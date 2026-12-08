@@ -36,8 +36,26 @@ def test_invalid_buffers_are_rejected_before_dispatch(
 
 @pytest.mark.parametrize(
     "in_size,out_size",
-    [(2560, 8192), (2560, 32), (4096, 2560), (9216, 2560), (2560, 1024)],
-    ids=["qkv", "gate-scalar", "out-proj", "down-proj", "kv-proj"],
+    [
+        (2560, 8192),
+        (2560, 32),
+        (4096, 2560),
+        (9216, 2560),
+        (2560, 1024),
+        (128, 3),
+        (256, 5),
+        (2563, 32),
+    ],
+    ids=[
+        "qkv",
+        "gate-scalar",
+        "out-proj",
+        "down-proj",
+        "kv-proj",
+        "bn8-tm1-tail",
+        "bn8-inward-tail",
+        "bn8-leftover-k",
+    ],
 )
 def test_matches_float32_matvec_on_widened_weights(in_size: int, out_size: int) -> None:
     """Decoder shapes cover every MLX 0.32.5 tile configuration the model reaches."""

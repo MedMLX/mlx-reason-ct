@@ -216,7 +216,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 </details>
 
-Source BF16 arithmetic kernels retain the FlashAttention BSD license (submodule 6c4f74fb338e0c3cdb07ac6f5eab5f54fc367c15) and MLX 0.32.2 MIT fragment/layout notices. Their complete licenses are retained in this notice. `docs/development.md` on the repository's `dev` branch records the pinned arithmetic and table sources.
+Source BF16 arithmetic kernels retain the FlashAttention BSD license (submodule 6c4f74fb338e0c3cdb07ac6f5eab5f54fc367c15) and MLX 0.32.2 MIT fragment/layout notices. Their complete licenses are retained in this notice. The [arithmetic table manifest](src/mlx_reason_ct/source_arithmetic_assets/manifest.json) records the source revisions and table files.
 
 
 <a id="apache-2-0-txt-full-text"></a>

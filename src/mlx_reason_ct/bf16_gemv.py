@@ -83,11 +83,11 @@ _SOURCE = """
       threadgroup float* tgp_results = tgp_memory + sgN * (blockM + TM) + bm;
       if (thrN == 0) {
         for (int tm = 0; tm < TM; tm++) tgp_results[tm] = result[tm];
-        threadgroup_barrier(mem_flags::mem_none);
-        if (sgN == 0) {
-          for (int sgn = 1; sgn < BN; sgn++) {
-            for (int tm = 0; tm < TM; tm++) result[tm] += tgp_results[sgn * (blockM + TM) + tm];
-          }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (thrN == 0 && sgN == 0) {
+        for (int sgn = 1; sgn < BN; sgn++) {
+          for (int tm = 0; tm < TM; tm++) result[tm] += tgp_results[sgn * (blockM + TM) + tm];
         }
       }
     }
