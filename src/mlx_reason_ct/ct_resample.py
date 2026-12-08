@@ -1,4 +1,4 @@
-"""MONAI 1.6 / PyTorch 2.13 CPU float32 CT resampling, without Torch.
+"""MONAI 1.6 / PyTorch 2.13 float32 CT resampling on MLX Metal GPU, without Torch.
 
 Keep normalized affine-grid rounding and border-clamped trilinear corner order.
 Direct interpolation in float64 voxel coordinates changes BF16 input rounding.
@@ -7,7 +7,87 @@ Source operations are recorded in docs/development.md; licenses in THIRD_PARTY_N
 
 from __future__ import annotations
 
+from functools import cache
+
 import numpy as np
+from medmlx_core.typing import MetalKernel, MlxRuntime
+
+from mlx_reason_ct.runtime import import_mlx
+
+_RESAMPLE_SOURCE = """
+#pragma clang fp contract(off)
+uint idx = thread_position_in_grid.x;
+uint out_x = dims[3], out_y = dims[4], out_z = dims[5];
+uint total = out_x * out_y * out_z;
+if (idx >= total) return;
+uint iz = idx % out_z;
+uint iy = (idx / out_z) % out_y;
+uint ix = idx / (out_y * out_z);
+float ax0 = axis0[ix];
+float ax1 = axis1[iy];
+float ax2 = axis2[iz];
+bool small_grid = dims[6] != 0;
+uint in_dims[3] = {dims[0], dims[1], dims[2]};
+int lo[3], hi[3];
+float frac[3];
+for (int a = 0; a < 3; ++a) {
+    float t0 = theta[a * 4 + 0];
+    float t1 = theta[a * 4 + 1];
+    float t2 = theta[a * 4 + 2];
+    float t3 = theta[a * 4 + 3];
+    float g;
+    if (small_grid) {
+        g = ((ax2 * t2 + ax1 * t1) + ax0 * t0) + t3;
+    } else {
+        float carry = ax2 * t2;
+        float p = ax0 * t0;
+        float pe = fma(ax0, t0, -p);
+        float s = p + carry;
+        float v = s - p;
+        float se = ((p - (s - v)) + (carry - v)) + pe;
+        float even = s + se;
+        float odd = ax1 * t1 + t3;
+        g = even + odd;
+    }
+    float size_f = float(in_dims[a]);
+    float c = clamp(((g + 1.0f) * size_f - 1.0f) * 0.5f, 0.0f, float(in_dims[a] - 1));
+    float fl = floor(c);
+    int l = int(fl);
+    lo[a] = l;
+    hi[a] = min(l + 1, int(in_dims[a] - 1));
+    frac[a] = c - fl;
+}
+size_t stride_y = size_t(in_dims[2]);
+size_t stride_x = size_t(in_dims[1]) * stride_y;
+float res = 0.0f;
+for (int sx = 0; sx < 2; ++sx) {
+    int vx = sx ? hi[0] : lo[0];
+    float wx = sx ? frac[0] : (1.0f - frac[0]);
+    for (int sy = 0; sy < 2; ++sy) {
+        int vy = sy ? hi[1] : lo[1];
+        float wy = sy ? frac[1] : (1.0f - frac[1]);
+        for (int sz = 0; sz < 2; ++sz) {
+            int vz = sz ? hi[2] : lo[2];
+            float wz = sz ? frac[2] : (1.0f - frac[2]);
+            float w = (wz * wy) * wx;
+            res += values[size_t(vx) * stride_x + size_t(vy) * stride_y + size_t(vz)] * w;
+        }
+    }
+}
+out[idx] = res;
+"""
+
+
+@cache
+def _resample_kernel() -> tuple[MlxRuntime, MetalKernel]:
+    mx = import_mlx()
+    kernel = mx.fast.metal_kernel(
+        name="reason_ct_resample_fp32",
+        input_names=["values", "axis0", "axis1", "axis2", "theta", "dims"],
+        output_names=["out"],
+        source=_RESAMPLE_SOURCE,
+    )
+    return mx, kernel
 
 
 def _multiply4(left: np.ndarray, right: np.ndarray) -> np.ndarray:
@@ -42,29 +122,6 @@ def _axis(length: int) -> np.ndarray:
     return (values * np.float32(length - 1)) / np.float32(length)
 
 
-def _sample(values: np.ndarray, grid: np.ndarray) -> np.ndarray:
-    """Trilinearly sample ``values`` at normalized ``grid`` points ``(..., 3)``; border-clamped."""
-
-    coordinates = [
-        np.clip(((grid[..., axis] + 1) * size - 1) / 2, 0, size - 1)
-        for axis, size in enumerate(values.shape)
-    ]
-    lower = [np.floor(c).astype(np.intp) for c in coordinates]
-    upper = [np.minimum(lo + 1, size - 1) for lo, size in zip(lower, values.shape, strict=True)]
-    fractions = [c - lo.astype(np.float32) for c, lo in zip(coordinates, lower, strict=True)]
-    result = np.zeros(grid.shape[:-1], dtype=np.float32)
-    # Source W corresponds to array axis 2: its weight and corner vary first.
-    for ix in (0, 1):
-        for iy in (0, 1):
-            for iz in (0, 1):
-                bits = (ix, iy, iz)
-                indices = tuple(upper[a] if bits[a] else lower[a] for a in range(3))
-                weights = [fractions[a] if bits[a] else 1 - fractions[a] for a in range(3)]
-                weight = (weights[2] * weights[1]) * weights[0]
-                result += values[indices] * weight
-    return result
-
-
 def resample_ct(values: np.ndarray, mapping: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
     """Sample a finite XYZ FP32 HU volume using the source output-to-input map.
 
@@ -72,30 +129,35 @@ def resample_ct(values: np.ndarray, mapping: np.ndarray, shape: tuple[int, ...])
     voxel-center indices. ``shape`` is the output ``(X, Y, Z)`` shape; the result is
     a float32 array of that shape. Normalization uses align_corners=False;
     out-of-bounds locations clamp to the input border.
-    Eight output planes bound temporary coordinate and interpolation storage.
     """
+    if len(shape) != 3 or values.ndim != 3:
+        raise ValueError("resample_ct requires a 3D volume and 3D output shape")
+    if 0 in shape or values.size == 0:
+        return np.empty(shape, dtype=np.float32)
     theta = _multiply4(
         _multiply4(_normalize(values.shape), mapping.astype(np.float32)),
         np.linalg.inv(_normalize(shape)),
     )[:3]
     axes = [_axis(n) for n in shape]
-    result = np.empty(shape, dtype=np.float32)
-    small_grid = int(np.prod(shape)) * 12 < 400
-    for start in range(0, shape[0], 8):
-        x = axes[0][start : start + 8, None, None, None]
-        y = axes[1][None, :, None, None]
-        z = axes[2][None, None, :, None]
-        if small_grid:
-            # The source's small bmm kernel stores each scalar product and sum.
-            grid = ((z * theta[:, 2] + y * theta[:, 1]) + x * theta[:, 0]) + theta[:, 3]
-        else:
-            # The pinned CPU K4 grid product carries terms (0,2) and (1,3).
-            # W/Y/X indexing makes Z the first product and X its fused addend.
-            carry = z * theta[:, 2]
-            even = (
-                x.astype(np.float64) * theta[:, 0].astype(np.float64) + carry.astype(np.float64)
-            ).astype(np.float32)
-            odd = y * theta[:, 1] + theta[:, 3]
-            grid = even + odd
-        result[start : start + 8] = _sample(values, grid)
-    return result
+    small_grid = int(int(np.prod(shape)) * 12 < 400)
+    mx, kernel = _resample_kernel()
+    dims = mx.array(
+        [*values.shape, *shape, small_grid],
+        dtype=mx.uint32,
+    )
+    result = kernel(
+        inputs=[
+            mx.array(np.ascontiguousarray(values, dtype=np.float32)),
+            mx.array(axes[0]),
+            mx.array(axes[1]),
+            mx.array(axes[2]),
+            mx.array(np.ascontiguousarray(theta, dtype=np.float32).reshape(-1)),
+            dims,
+        ],
+        grid=(int(np.prod(shape)), 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[shape],
+        output_dtypes=[mx.float32],
+        stream=mx.gpu,
+    )[0]
+    return np.array(result, dtype=np.float32)

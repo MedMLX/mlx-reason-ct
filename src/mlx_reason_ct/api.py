@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -182,6 +183,16 @@ def _validate_history(
     return tuple(resolved)
 
 
+@lru_cache(maxsize=1)
+def _compiled_greedy_selector() -> Callable[[Array], tuple[Array, Array]]:
+    mx = import_mlx()
+    return mx.compile(lambda v: (mx.all(mx.isfinite(v)), mx.argmax(v[0, -1])))
+
+
+def _compiled_greedy_select(values: Array) -> tuple[Array, Array]:
+    return _compiled_greedy_selector()(values)
+
+
 def generate(
     model: GenerationModel,
     inputs: VolumePrompt,
@@ -284,7 +295,7 @@ def generate(
 
     def launch(values: Array) -> tuple[Array, Array]:
         """Queue the finiteness check and greedy choice without waiting for them."""
-        finite, choice = mx.all(mx.isfinite(values)), mx.argmax(values[0, -1])
+        finite, choice = _compiled_greedy_select(values)
         mx.async_eval(finite, choice, *cache.arrays())
         return finite, choice
 

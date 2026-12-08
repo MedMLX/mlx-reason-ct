@@ -7,15 +7,17 @@ long CT token sequences.
 
 from __future__ import annotations
 
+import json
 import math
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from mlx_reason_ct._native_types import Array
 
 from medmlx_core.typing import MetalKernel, MlxRuntime
 
+from mlx_reason_ct._payloads import KernelSpec
 from mlx_reason_ct.errors import InvalidInputError
 from mlx_reason_ct.runtime import import_mlx
 
@@ -77,13 +79,17 @@ def _triangle_kernel() -> MetalKernel:
     )
 
 
+def _validate_triangle(attn: Array) -> None:
+    if attn.ndim < 2 or attn.shape[-2:] != (64, 64) or not attn.size or attn.dtype != mx.float32:
+        raise InvalidInputError("Triangle solve requires nonempty FP32 (..., 64, 64) matrices")
+
+
 def triangle_fp32(attn: Array) -> Array:
     """Resolve strictly lower FP32 ``(..., 64, 64)`` attention in one dispatch.
 
     Reject incompatible buffers before the fixed-size FP32 kernel dispatch.
     """
-    if attn.ndim < 2 or attn.shape[-2:] != (64, 64) or not attn.size or attn.dtype != mx.float32:
-        raise InvalidInputError("Triangle solve requires nonempty FP32 (..., 64, 64) matrices")
+    _validate_triangle(attn)
     return _triangle_kernel()(
         inputs=[attn],
         grid=(attn.size // 4096 * 256, 1, 1),
@@ -91,6 +97,91 @@ def triangle_fp32(attn: Array) -> Array:
         output_shapes=[attn.shape],
         output_dtypes=[mx.float32],
     )[0]
+
+
+@cache
+def _triangle_source_bf16_kernel() -> MetalKernel:
+    """Build the source-BF16 64-row solve with ``triangle_sum``'s ``gradual_add`` order."""
+    from mlx_reason_ct import source_arithmetic
+
+    specs = cast(
+        dict[str, KernelSpec], json.loads((source_arithmetic.ASSETS / "kernels.json").read_text())
+    )
+    return mx.fast.metal_kernel(
+        name="reason_ct_triangle_source_bf16",
+        input_names=["input"],
+        output_names=["output"],
+        header=specs["triangle_sum"]["header"],
+        source="""
+        uint tid = thread_position_in_threadgroup.x;
+        uint base = threadgroup_position_in_grid.x * 4096;
+        threadgroup float a[4096];
+        for (uint j = tid; j < 4096; j += 64) a[j] = input[base + j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 1; i < 64; ++i) {
+            float updated_val = 0.0f;
+            if (tid < i) {
+                volatile float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                for (uint r = 0; r < i; r += 4) {
+                    volatile float prod0 = a[i * 64 + r] * a[r * 64 + tid];
+                    p0 = gradual_add(p0, prod0);
+                    if (r + 1 < i) {
+                        volatile float prod1 = a[i * 64 + r + 1] * a[(r + 1) * 64 + tid];
+                        p1 = gradual_add(p1, prod1);
+                    }
+                    if (r + 2 < i) {
+                        volatile float prod2 = a[i * 64 + r + 2] * a[(r + 2) * 64 + tid];
+                        p2 = gradual_add(p2, prod2);
+                    }
+                    if (r + 3 < i) {
+                        volatile float prod3 = a[i * 64 + r + 3] * a[(r + 3) * 64 + tid];
+                        p3 = gradual_add(p3, prod3);
+                    }
+                }
+                volatile float combined = gradual_add(p0, p1);
+                combined = gradual_add(combined, p2);
+                combined = gradual_add(combined, p3);
+                updated_val = a[i * 64 + tid] + combined;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < i) a[i * 64 + tid] = updated_val;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint j = tid; j < 4096; j += 64) output[base + j] = a[j];
+        """,
+    )
+
+
+def triangle_source_bf16(attn: Array) -> Array:
+    """Resolve strictly lower FP32 ``(..., 64, 64)`` attention in source-BF16 order."""
+    _validate_triangle(attn)
+    return _triangle_source_bf16_kernel()(
+        inputs=[attn],
+        grid=(attn.size // 4096 * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[attn.shape],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+@mx.compile
+def _recur_group(
+    values: Array,
+    keys: Array,
+    q_exp: Array,
+    k_exp: Array,
+    g_end: Array,
+    attn_qk: Array,
+    prior: Array,
+) -> tuple[Array, Array]:
+    """Advance the chunk-to-chunk gated-delta recurrence across one group."""
+    parts: list[Array] = []
+    for i in range(values.shape[2]):
+        new = values[:, :, i] - keys[:, :, i] @ prior
+        part = q_exp[:, :, i] @ prior + attn_qk[:, :, i] @ new
+        prior = prior * g_end[:, :, i] + k_exp[:, :, i] @ new
+        parts.append(part)
+    return mx.concatenate(parts, axis=2), prior
 
 
 def source_cumsum(g: Array, *, source_rows: int | None = None) -> Array:
@@ -189,40 +280,26 @@ def chunk_delta(
         attn = mx.where(
             mx.eye(64, dtype=mx.bool_) | ~lower, 0, -(kb @ kg.swapaxes(-1, -2)) * decay
         )
-        if source_bfloat16:
-            for i in range(1, 64):
-                row = attn[..., i, :i]
-                product = row[..., :, None] * attn[..., :i, :i]
-                attn[..., i, :i] = row + source_arithmetic.sum_product(product)
-                mx.eval(attn)
-        else:
-            attn = triangle_fp32(attn)
+        attn = (triangle_source_bf16 if source_bfloat16 else triangle_fp32)(attn)
         attn = attn + mx.eye(64)
+        exp_gg = exponential(gg)
         values = attn @ vb
-        keys = attn @ (kb * exponential(gg)[..., None])
-        mx.eval(values, keys, decay)
-        parts: list[Array] = []
-        for i in range(end - begin):
-            qi, ki, gi = qg[:, :, i], kg[:, :, i], gg[:, :, i]
-            new = values[:, :, i] - keys[:, :, i] @ prior
-            attention = (qi @ ki.swapaxes(-1, -2)) * decay[:, :, i]
-            part = (qi * exponential(gi)[..., None]) @ prior + attention @ new
-            prior = (
-                prior * exponential(gi[..., -1, None, None])
-                + (ki * exponential(gi[..., -1, None] - gi)[..., None]).swapaxes(-1, -2) @ new
-            )
-            parts.append(part)
-        return mx.concatenate(parts, axis=2), prior
+        keys = attn @ (kb * exp_gg[..., None])
+        q_exp = qg * exp_gg[..., None]
+        k_exp = (kg * exponential(gg[..., -1, None] - gg)[..., None]).swapaxes(-1, -2)
+        g_end = exponential(gg[..., -1, None, None])
+        attn_qk = (qg @ kg.swapaxes(-1, -2)) * decay
+        return _recur_group(values, keys, q_exp, k_exp, g_end, attn_qk, prior)
 
     state = state.swapaxes(-1, -2)
-    output = mx.zeros((batch, heads, count * 64, v.shape[-1]), dtype=mx.float32)
+    group_parts: list[Array] = []
     # Sixteen 64-token blocks retain the existing evaluation cadence while
     # bounding repeated heads, transformed keys/values and decay workspaces.
     for begin in range(0, count, 16):
         end = min(begin + 16, count)
         part, state = run_group(begin, end, state)
-        output[:, :, begin * 64 : end * 64] = part
-        mx.eval(output, state)
-        del part
+        mx.eval(part, state)
+        group_parts.append(part)
+    output = group_parts[0] if len(group_parts) == 1 else mx.concatenate(group_parts, axis=2)
     result = mx.transpose(output[:, :, :length], (0, 2, 1, 3))
     return result, mx.contiguous(state.swapaxes(-1, -2))

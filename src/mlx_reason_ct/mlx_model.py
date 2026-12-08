@@ -42,6 +42,140 @@ if not TYPE_CHECKING:
     source_arithmetic = import_module("mlx_reason_ct.source_arithmetic")
 
 
+def _rms_fp32(x: Array, weight: Array) -> Array:
+    fp = x.astype(mx.float32)
+    value = fp * mx.rsqrt(mx.mean(fp * fp, axis=-1, keepdims=True) + 1e-6)
+    return value * (1 + weight.astype(mx.float32))
+
+
+def _silu_fp32(x: Array) -> Array:
+    fp = x.astype(mx.float32)
+    return (fp / (1 + mx.exp(-fp))).astype(x.dtype)
+
+
+def _sigmoid_fp32(x: Array) -> Array:
+    return (1 / (1 + mx.exp(-x.astype(mx.float32)))).astype(x.dtype)
+
+
+def _gemv_step(x: Array, weight: Array) -> Array:
+    return mx.reshape(gemv(mx.reshape(x, (-1,)), weight), (*x.shape[:-1], -1))
+
+
+def _rotary_fp32(x: Array, positions: Array, inv_freq: Array) -> Array:
+    phase = positions.astype(mx.float32)[..., None] * inv_freq
+    channels = [0 if j % 3 == 0 or j >= 30 and j % 3 == 2 else j % 3 for j in range(32)]
+    freqs = mx.stack([phase[axis, ..., j] for j, axis in enumerate(channels)], axis=-1)
+    freqs = mx.concatenate([freqs, freqs], axis=-1)
+    cos, sin = mx.cos(freqs).astype(x.dtype)[:, None], mx.sin(freqs).astype(x.dtype)[:, None]
+    head, tail = x[..., :64], x[..., 64:]
+    rotated = mx.concatenate([-head[..., 32:], head[..., :32]], axis=-1)
+    return mx.concatenate([head * cos + rotated * sin, tail], axis=-1)
+
+
+@mx.compile
+def _compiled_linear_layer(
+    x: Array,
+    conv: Array,
+    recurrent: Array,
+    w_in_norm: Array,
+    w_qkv: Array,
+    w_conv: Array,
+    w_a: Array,
+    w_b: Array,
+    dt_bias: Array,
+    a_log: Array,
+    w_norm: Array,
+    w_z: Array,
+    w_out: Array,
+    w_post_norm: Array,
+    w_gate: Array,
+    w_up: Array,
+    w_down: Array,
+) -> tuple[Array, Array, Array]:
+    h = _rms_fp32(x, w_in_norm)
+    qkv = _gemv_step(h, w_qkv)
+    conv_input = mx.concatenate([conv, qkv], axis=1)
+    new_conv = mx.contiguous(conv_input[:, -3:])
+    qkv = _silu_fp32(
+        mx.conv1d(conv_input, mx.transpose(w_conv.astype(qkv.dtype), (0, 2, 1)), groups=8192)
+    )
+    q, k, v = mx.split(qkv, [2048, 4096], axis=-1)
+    q, k = mx.reshape(q, (1, 1, 16, 128)), mx.reshape(k, (1, 1, 16, 128))
+    v = mx.reshape(v, (1, 1, 32, 128))
+    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * (128**-0.5)
+    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+    a = _gemv_step(h, w_a) + dt_bias.astype(mx.float32)
+    beta = _sigmoid_fp32(_gemv_step(h, w_b))
+    softplus = mx.where(a > 20, a, mx.log1p(mx.exp(a)))
+    log_decay = -mx.exp(a_log.astype(mx.float32)) * softplus
+    attn_h, new_rec = gated_delta.gated_delta_kernel(
+        q, k, v, mx.exp(log_decay), beta, recurrent
+    )
+    attn_h = (attn_h * mx.rsqrt(mx.mean(attn_h * attn_h, axis=-1, keepdims=True) + 1e-6)) * w_norm
+    z = mx.reshape(_gemv_step(h, w_z), (1, 1, 32, 128))
+    attn_h = attn_h * _silu_fp32(z)
+    x = x + _gemv_step(mx.reshape(attn_h, (1, 1, -1)), w_out)
+    ffn_h = _rms_fp32(x, w_post_norm)
+    x = x + _gemv_step(_silu_fp32(_gemv_step(ffn_h, w_gate)) * _gemv_step(ffn_h, w_up), w_down)
+    return x, new_conv, new_rec
+
+
+@mx.compile
+def _compiled_full_qkv(
+    x: Array,
+    positions: Array,
+    inv_freq: Array,
+    w_in_norm: Array,
+    w_q: Array,
+    w_qn: Array,
+    w_k: Array,
+    w_kn: Array,
+    w_v: Array,
+) -> tuple[Array, Array, Array, Array]:
+    h = _rms_fp32(x, w_in_norm)
+    q, gate = mx.split(mx.reshape(_gemv_step(h, w_q), (1, 1, 16, 512)), 2, axis=-1)
+    q = mx.transpose(_rms_fp32(q, w_qn), (0, 2, 1, 3))
+    k = mx.transpose(_rms_fp32(mx.reshape(_gemv_step(h, w_k), (1, 1, 4, 256)), w_kn), (0, 2, 1, 3))
+    v = mx.transpose(mx.reshape(_gemv_step(h, w_v), (1, 1, 4, 256)), (0, 2, 1, 3))
+    return _rotary_fp32(q, positions, inv_freq), _rotary_fp32(k, positions, inv_freq), v, gate
+
+
+@mx.compile
+def _compiled_full_kv_sdpa(
+    q: Array,
+    k: Array,
+    v: Array,
+    k_buf: Array,
+    v_buf: Array,
+    offset_arr: Array,
+) -> tuple[Array, Array, Array]:
+    k_buf = mx.slice_update(k_buf, k, offset_arr, axes=[2])
+    v_buf = mx.slice_update(v_buf, v, offset_arr, axes=[2])
+    mask = mx.arange(k_buf.shape[2])[None, :] <= offset_arr
+    attn = mx.fast.scaled_dot_product_attention(q, k_buf, v_buf, scale=256**-0.5, mask=mask)
+    return attn, k_buf, v_buf
+
+
+@mx.compile
+def _compiled_full_post(
+    x: Array,
+    attn: Array,
+    gate: Array,
+    w_o: Array,
+    w_post_norm: Array,
+    w_gate: Array,
+    w_up: Array,
+    w_down: Array,
+) -> Array:
+    h_attn = mx.reshape(mx.transpose(attn, (0, 2, 1, 3)), (1, 1, -1))
+    x = x + _gemv_step(h_attn * _sigmoid_fp32(mx.reshape(gate, (1, 1, -1))), w_o)
+    ffn_h = _rms_fp32(x, w_post_norm)
+    return x + _gemv_step(_silu_fp32(_gemv_step(ffn_h, w_gate)) * _gemv_step(ffn_h, w_up), w_down)
+
+
+_compiled_final_rms = mx.compile(_rms_fp32)
+
+
 @dataclass
 class DecoderCache:
     """One request's full-attention KV and linear-attention convolution/state.
@@ -162,7 +296,7 @@ class NativeModel:
 
     def _ffn_residual(
         self, x: Array, h: Array, rows: int, project: Callable[[Array], Array], *,
-        scale: Array | None = None, evaluate: bool = True,
+        scale: Array | None = None,
     ) -> Array:
         """Fill a residual destination without retaining a full collection of FFN outputs.
 
@@ -181,10 +315,7 @@ class NativeModel:
             return residual + scale * part
 
         if h.shape[1] <= rows:
-            part = project(h)
-            if evaluate:
-                mx.eval(part)
-            return add(part, x)
+            return add(project(h), x)
         if self.ffn_output_policy == "concatenate":
             parts: list[Array] = []
             for start in range(0, h.shape[1], rows):
@@ -212,8 +343,7 @@ class NativeModel:
         if x.dtype == mx.bfloat16:
             return source_arithmetic.silu(x)
         # ATen's SiLU divides directly; x * sigmoid(x) rounds twice in FP32.
-        fp = x.astype(mx.float32)
-        return (fp / (1 + mx.exp(-fp))).astype(x.dtype)
+        return _silu_fp32(x)
 
     @staticmethod
     def sigmoid(x: Array) -> Array:
@@ -221,7 +351,7 @@ class NativeModel:
         if x.dtype == mx.bfloat16:
             return source_arithmetic.sigmoid(x)
         # ATen computes BF16 activations in opmath FP32, then casts once.
-        return (1 / (1 + mx.exp(-x.astype(mx.float32)))).astype(x.dtype)
+        return _sigmoid_fp32(x)
 
     @staticmethod
     def gelu(x: Array) -> Array:
@@ -451,15 +581,7 @@ class NativeModel:
         ``VolumePrompt.position_ids``). Only the first 64 channels of each head are
         rotated; the rest pass through.
         """
-        phase = positions.astype(mx.float32)[..., None] * self.text_inv_freq
-        # Interleaved temporal/height/width sections 11/11/10, exactly as Qwen3.5.
-        channels = [0 if j % 3 == 0 or j >= 30 and j % 3 == 2 else j % 3 for j in range(32)]
-        freqs = mx.stack([phase[axis, ..., j] for j, axis in enumerate(channels)], axis=-1)
-        freqs = mx.concatenate([freqs, freqs], axis=-1)
-        cos, sin = mx.cos(freqs).astype(x.dtype)[:, None], mx.sin(freqs).astype(x.dtype)[:, None]
-        head, tail = x[..., :64], x[..., 64:]
-        rotated = mx.concatenate([-head[..., 32:], head[..., :32]], axis=-1)
-        return mx.concatenate([head * cos + rotated * sin, tail], axis=-1)
+        return _rotary_fp32(x, positions, self.text_inv_freq)
 
     def full_attention(
         self,
@@ -627,6 +749,115 @@ class NativeModel:
         value = self.weights["model.language_model.embed_tokens.weight"][ids]
         return value if self.precision == "source_bfloat16" else value.astype(mx.float32)
 
+    def _can_compile_decode(self) -> bool:
+        ready = cast(bool | None, getattr(self, "_compile_ready", None))
+        if ready is None:
+            ready = (
+                self.accumulate_float32
+                and "model.language_model.layers.0.linear_attn.in_proj_qkv.weight" in self.weights
+                and all(
+                    w.dtype == mx.bfloat16
+                    for k, w in self.weights.items()
+                    if k.startswith("model.language_model.layers.")
+                    and k.endswith(".weight")
+                    and w.ndim == 2
+                )
+                and not any(
+                    k.startswith("model.language_model.layers.") and k.endswith(".bias")
+                    for k in self.weights
+                )
+            )
+            self._compile_ready = ready
+        return ready
+
+    def _decode_compiled_step(
+        self, x: Array, positions: Array, cache: DecoderCache
+    ) -> tuple[Array, DecoderCache]:
+        """Run a compiled single-token fast-bf16 decode step across all 32 layers."""
+        w = self.weights
+        chunk_size = cache.kv_chunk_size
+        offset = cache.offset
+        required = offset + 1
+        offset_arr = mx.array(offset, dtype=mx.int32)
+        for i in range(32):
+            p = f"model.language_model.layers.{i}"
+            st = cache.layers[i]
+            if (i + 1) % 4:
+                conv = st.get("conv")
+                if conv is None:
+                    conv = mx.zeros((1, 3, 8192), dtype=mx.float32)
+                recurrent = st.get("recurrent")
+                if recurrent is None:
+                    recurrent = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
+                else:
+                    recurrent = recurrent.astype(mx.float32)
+                x, st["conv"], st["recurrent"] = _compiled_linear_layer(
+                    x,
+                    conv,
+                    recurrent,
+                    w[p + ".input_layernorm.weight"],
+                    w[p + ".linear_attn.in_proj_qkv.weight"],
+                    w[p + ".linear_attn.conv1d.weight"],
+                    w[p + ".linear_attn.in_proj_a.weight"],
+                    w[p + ".linear_attn.in_proj_b.weight"],
+                    w[p + ".linear_attn.dt_bias"],
+                    w[p + ".linear_attn.A_log"],
+                    w[p + ".linear_attn.norm.weight"],
+                    w[p + ".linear_attn.in_proj_z.weight"],
+                    w[p + ".linear_attn.out_proj.weight"],
+                    w[p + ".post_attention_layernorm.weight"],
+                    w[p + ".mlp.gate_proj.weight"],
+                    w[p + ".mlp.up_proj.weight"],
+                    w[p + ".mlp.down_proj.weight"],
+                )
+            else:
+                q, k, v, gate = _compiled_full_qkv(
+                    x,
+                    positions,
+                    self.text_inv_freq,
+                    w[p + ".input_layernorm.weight"],
+                    w[p + ".self_attn.q_proj.weight"],
+                    w[p + ".self_attn.q_norm.weight"],
+                    w[p + ".self_attn.k_proj.weight"],
+                    w[p + ".self_attn.k_norm.weight"],
+                    w[p + ".self_attn.v_proj.weight"],
+                )
+                if chunk_size:
+                    capacity = cache_capacity(required, chunk_size)
+                    if "k" not in st:
+                        st["k"] = mx.zeros((1, 4, capacity, 256), dtype=k.dtype)
+                        st["v"] = mx.zeros((1, 4, capacity, 256), dtype=v.dtype)
+                    elif required > st["k"].shape[2]:
+                        extra = capacity - st["k"].shape[2]
+                        for name in ("k", "v"):
+                            st[name] = mx.concatenate(
+                                [st[name], mx.zeros((1, 4, extra, 256), dtype=st[name].dtype)],
+                                axis=2,
+                            )
+                    attn, st["k"], st["v"] = _compiled_full_kv_sdpa(
+                        q, k, v, st["k"], st["v"], offset_arr
+                    )
+                else:
+                    layer_offset = 0
+                    if "k" in st:
+                        layer_offset = st["k"].shape[2]
+                        k = mx.concatenate([st["k"], k], axis=2)
+                        v = mx.concatenate([st["v"], v], axis=2)
+                    st.update(k=k, v=v)
+                    attn = self.attention(q, k, v.astype(q.dtype), causal=True, offset=layer_offset)
+                x = _compiled_full_post(
+                    x,
+                    attn,
+                    gate,
+                    w[p + ".self_attn.o_proj.weight"],
+                    w[p + ".post_attention_layernorm.weight"],
+                    w[p + ".mlp.gate_proj.weight"],
+                    w[p + ".mlp.up_proj.weight"],
+                    w[p + ".mlp.down_proj.weight"],
+                )
+        cache.offset += 1
+        return _compiled_final_rms(x, w["model.language_model.norm.weight"]), cache
+
     def decode(
         self, embeddings: Array, positions: Array, cache: DecoderCache | None = None
     ) -> tuple[Array, DecoderCache]:
@@ -644,6 +875,8 @@ class NativeModel:
         # evaluation boundaries do not change which kernels run.
         step = embeddings.shape[1] == 1
         x = embeddings.astype(mx.float32 if self.accumulate_float32 else self.dtype)
+        if step and x.shape == (1, 1, 2560) and self._can_compile_decode():
+            return self._decode_compiled_step(x, positions, cache)
         for i in range(32):
             p = f"model.language_model.layers.{i}"
             h = self.rms(x, p + ".input_layernorm")
@@ -683,7 +916,7 @@ class NativeModel:
                     source_length=source_length,
                 )
 
-            x = self._ffn_residual(x, h, rows, language_ffn, evaluate=not step)
+            x = self._ffn_residual(x, h, rows, language_ffn)
             if not step:
                 mx.eval(x, *cache.layers[i].values())
         cache.offset += embeddings.shape[1]

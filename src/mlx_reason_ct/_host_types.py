@@ -61,6 +61,9 @@ class Nibabel(Protocol):
 class Ndimage(Protocol):
     def binary_fill_holes(self, input: NDArray[np.bool_]) -> NDArray[np.bool_]: ...
     def label(self, input: NDArray[np.bool_]) -> tuple[NDArray[np.int32], int]: ...
+    def find_objects(
+        self, input: NDArray[np.int32], max_label: int = 0
+    ) -> list[tuple[slice, ...] | None]: ...
 
 
 class Encoding(Protocol):

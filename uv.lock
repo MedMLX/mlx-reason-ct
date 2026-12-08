@@ -133,6 +133,20 @@ wheels = [
 ]
 
 [[package]]
+name = "hypothesis"
+version = "6.170.34"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "sortedcontainers" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/fa/71/e743b072655d7b92feee0312ab4e000510e68f12b18c931727767998d08b/hypothesis-6.170.34.tar.gz", hash = "sha256:8180a800a56ee6173c5e436ac7812753ff9c29a6a13636459ca69f1633973302", size = 524556, upload-time = "2026-12-08T17:37:33.115Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/72/17/9b8a29b2a8f1ab1d67d4a5c3ac9a607c1aead20e04c2f16eefdda3b33171/hypothesis-6.170.34-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:05390033524b4640b616c28a58430555a227cff40c1cdc3471dac9f8a20d3e58", size = 799656, upload-time = "2026-12-08T17:36:22.529Z" },
+    { url = "https://files.pythonhosted.org/packages/91/f6/5b53e618b5b1440597d2ef3c18020750bea1d5e131444dd58451fe7d05bc/hypothesis-6.170.34-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:8489fbe30502ceb17b2bf366a418179aa423426c4569d27e95ac11ebb7205bf0", size = 798416, upload-time = "2026-12-08T17:37:32.015Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/68/0375f8c6b45d143e7afea6e6d486f3c5300dc7815e8175baebef40067761/hypothesis-6.170.34-cp315-abi3.abi3t-macosx_11_0_arm64.whl", hash = "sha256:2719da24dbb287214eb71e8229db22eb8f42fbe25867bd4bd1ebe0a2ec2c6c67", size = 796233, upload-time = "2026-12-08T17:36:32.544Z" },
+]
+
+[[package]]
 name = "idna"
 version = "3.20"
 source = { registry = "https://pypi.org/simple" }
@@ -253,6 +267,7 @@ tools = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "hypothesis" },
     { name = "pyright" },
     { name = "pytest" },
     { name = "ruff" },
@@ -274,6 +289,7 @@ provides-extras = ["tools"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "hypothesis", specifier = ">=6.140,<7" },
     { name = "pyright", specifier = "==1.1.414" },
     { name = "pytest", specifier = "==9.1.1" },
     { name = "ruff", specifier = "==0.15.21" },
@@ -397,6 +413,15 @@ sdist = { url = "https://files.pythonhosted.org/packages/7e/74/66de6258867beb2ef
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2a/f5/769f36d14922b8071a43e95d24d18b6bdafad10d7f5cf647867e1ac052bc/scipy-1.18.1-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:e6fb6a55cc0ba97b59a1f288fb86dc6fce8bdfc0fffcbfd015e3a954bf2a2d93", size = 28715106, upload-time = "2026-08-21T23:24:40.775Z" },
     { url = "https://files.pythonhosted.org/packages/9a/d7/21d890274f75ea37a8209d5519e72da3da90302e3b9fb8397a0918386a62/scipy-1.18.1-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:ea324d9dd34c38bfb9bec8ca4d1b407db97dbb74029f566b8e322b1b6fe56fe6", size = 20456846, upload-time = "2026-08-21T23:24:45.066Z" },
+]
+
+[[package]]
+name = "sortedcontainers"
+version = "2.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e8/c4/ba2f8066cceb6f23394729afe52f3bf7adec04bf9ed2c820b39e19299111/sortedcontainers-2.4.0.tar.gz", hash = "sha256:25caa5a06cc30b6b83d11423433f65d1f9d76c4c6a0c90e3379eaa43b9bfdb88", size = 30594, upload-time = "2021-05-16T22:03:42.897Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/32/46/9cb0e58b2deb7f82b84065f37f3bffeb12413f947f9388e4cac22c4621ce/sortedcontainers-2.4.0-py2.py3-none-any.whl", hash = "sha256:a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0", size = 29575, upload-time = "2021-05-16T22:03:41.177Z" },
 ]
 
 [[package]]

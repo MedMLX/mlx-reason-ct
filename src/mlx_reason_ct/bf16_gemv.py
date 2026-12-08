@@ -48,30 +48,55 @@ _SOURCE = """
     const int bm = (simdM + thrM) * TM;
     int bn = (simdN + thrN) * TN;
     int out_row = tid.x * blockM + bm;
-    if (out_row >= out_vec_size) return;
-    // Shift the tail block inwards so every read stays inside the matrix.
-    out_row = out_row + TM <= out_vec_size ? out_row : out_vec_size - TM;
+    if (BN == 1 && out_row >= out_vec_size) return;
     const device bfloat16_t* m = mat + size_t(out_row) * in_vec_size;
     const int n_iter = in_vec_size / blockN;
     const int leftover = in_vec_size - blockN * n_iter;
-    for (int i = 0; i < n_iter; ++i) {
-      for (int tn = 0; tn < TN; tn++) v_coeff[tn] = vec[bn + tn];
-      int offset = 0;
-      for (int tm = 0; tm < TM; tm++) {
-        for (int tn = 0; tn < TN; tn++) inter[tn] = static_cast<float>(m[offset + bn + tn]);
-        for (int tn = 0; tn < TN; tn++) result[tm] += inter[tn] * v_coeff[tn];
-        offset += in_vec_size;
-      }
-      bn += blockN;
-    }
-    if (leftover > 0) {
-      for (int tn = 0; tn < TN; tn++) v_coeff[tn] = bn + tn < in_vec_size ? vec[bn + tn] : 0.0f;
-      for (int tm = 0; tm < TM; tm++) {
-        for (int tn = 0; tn < TN; tn++) {
-          inter[tn] = bn + tn < in_vec_size
-              ? static_cast<float>(m[tm * in_vec_size + bn + tn]) : 0.0f;
+    if (out_row + TM <= out_vec_size) {
+      for (int i = 0; i < n_iter; ++i) {
+        for (int tn = 0; tn < TN; tn++) v_coeff[tn] = vec[bn + tn];
+        size_t offset = 0;
+        for (int tm = 0; tm < TM; tm++) {
+          for (int tn = 0; tn < TN; tn++) inter[tn] = static_cast<float>(m[offset + bn + tn]);
+          for (int tn = 0; tn < TN; tn++) result[tm] += inter[tn] * v_coeff[tn];
+          offset += in_vec_size;
         }
-        for (int tn = 0; tn < TN; tn++) result[tm] += inter[tn] * v_coeff[tn];
+        bn += blockN;
+      }
+      if (leftover > 0) {
+        for (int tn = 0; tn < TN; tn++) v_coeff[tn] = bn + tn < in_vec_size ? vec[bn + tn] : 0.0f;
+        for (int tm = 0; tm < TM; tm++) {
+          for (int tn = 0; tn < TN; tn++) {
+            inter[tn] = bn + tn < in_vec_size
+                ? static_cast<float>(m[size_t(tm) * in_vec_size + bn + tn]) : 0.0f;
+          }
+          for (int tn = 0; tn < TN; tn++) result[tm] += inter[tn] * v_coeff[tn];
+        }
+      }
+    } else if (out_row < out_vec_size) {
+      for (int i = 0; i < n_iter; ++i) {
+        for (int tn = 0; tn < TN; tn++) v_coeff[tn] = vec[bn + tn];
+        size_t offset = 0;
+        for (int tm = 0; tm < TM; tm++) {
+          if (out_row + tm < out_vec_size) {
+            for (int tn = 0; tn < TN; tn++) inter[tn] = static_cast<float>(m[offset + bn + tn]);
+            for (int tn = 0; tn < TN; tn++) result[tm] += inter[tn] * v_coeff[tn];
+          }
+          offset += in_vec_size;
+        }
+        bn += blockN;
+      }
+      if (leftover > 0) {
+        for (int tn = 0; tn < TN; tn++) v_coeff[tn] = bn + tn < in_vec_size ? vec[bn + tn] : 0.0f;
+        for (int tm = 0; tm < TM; tm++) {
+          if (out_row + tm < out_vec_size) {
+            for (int tn = 0; tn < TN; tn++) {
+              inter[tn] = bn + tn < in_vec_size
+                  ? static_cast<float>(m[size_t(tm) * in_vec_size + bn + tn]) : 0.0f;
+            }
+            for (int tn = 0; tn < TN; tn++) result[tm] += inter[tn] * v_coeff[tn];
+          }
+        }
       }
     }
     for (int tm = 0; tm < TM; tm++) {
@@ -91,8 +116,10 @@ _SOURCE = """
         }
       }
     }
-    if (simdN == 0 && thrN == 0) {
-      for (int tm = 0; tm < TM; tm++) out[out_row + tm] = result[tm];
+    if (simdN == 0 && thrN == 0 && out_row < out_vec_size) {
+      for (int tm = 0; tm < TM; tm++) {
+        if (out_row + tm < out_vec_size) out[out_row + tm] = result[tm];
+      }
     }
 """
 

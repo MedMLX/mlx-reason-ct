@@ -65,7 +65,7 @@ Weights = "https://huggingface.co/MedMLX/MLX-Reason-CT"
 MedMLX = "https://github.com/MedMLX/medmlx"
 
 [dependency-groups]
-dev = ["ruff==0.15.21", "pytest==9.1.1", "pyright==1.1.414"]
+dev = ["hypothesis>=6.140,<7", "ruff==0.15.21", "pytest==9.1.1", "pyright==1.1.414"]
 
 [tool.hatch.build]
 exclude = [

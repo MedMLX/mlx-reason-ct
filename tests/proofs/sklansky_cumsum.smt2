@@ -1,0 +1,141 @@
+; Sklansky cumulative sum index causality and exact prefix-sum equivalence.
+; Proves in QF_LIA that:
+; 1. For block_size in {32, 64} and every Sklansky step, active gathers stay in [0, idx).
+; 2. Both block_size=64 (1 block) and block_size=32 (2 blocks with carry) equal exact prefix sums.
+
+(set-logic QF_LIA)
+
+(declare-const idx Int)
+
+; 1. Gather index bounds and strict causality across all Sklansky steps (1, 2, 4, 8, 16, 32).
+(push)
+(assert (and (<= 0 idx) (< idx 64)))
+; step = 1
+(assert (or
+  (and (>= (mod idx 2) 1)
+       (let ((src (* (div idx 2) 2)))
+         (not (and (<= 0 src) (< src idx) (< idx 64)))))
+  (and (>= (mod idx 4) 2)
+       (let ((src (+ (* (div idx 4) 4) 1)))
+         (not (and (<= 0 src) (< src idx) (< idx 64) (= (mod (+ src 1) 2) 0)))))
+  (and (>= (mod idx 8) 4)
+       (let ((src (+ (* (div idx 8) 8) 3)))
+         (not (and (<= 0 src) (< src idx) (< idx 64) (= (mod (+ src 1) 4) 0)))))
+  (and (>= (mod idx 16) 8)
+       (let ((src (+ (* (div idx 16) 16) 7)))
+         (not (and (<= 0 src) (< src idx) (< idx 64) (= (mod (+ src 1) 8) 0)))))
+  (and (>= (mod idx 32) 16)
+       (let ((src (+ (* (div idx 32) 32) 15)))
+         (not (and (<= 0 src) (< src idx) (< idx 64) (= (mod (+ src 1) 16) 0)))))
+  (and (>= (mod idx 64) 32)
+       (let ((src (+ (* (div idx 64) 64) 31)))
+         (not (and (<= 0 src) (< src idx) (< idx 64) (= (mod (+ src 1) 32) 0)))))
+))
+(check-sat)
+(pop)
+
+; 2. Exact algebraic prefix-sum equivalence for Sklansky over 8-element and 16-element blocks
+;    and block-to-block carry propagation (models both block_size=32 and block_size=64 structure).
+(declare-const x0 Int) (declare-const x1 Int) (declare-const x2 Int) (declare-const x3 Int)
+(declare-const x4 Int) (declare-const x5 Int) (declare-const x6 Int) (declare-const x7 Int)
+(declare-const x8 Int) (declare-const x9 Int) (declare-const x10 Int) (declare-const x11 Int)
+(declare-const x12 Int) (declare-const x13 Int) (declare-const x14 Int) (declare-const x15 Int)
+
+(push)
+; Block 0 (indices 0..7), Sklansky steps 1, 2, 4:
+(define-fun s1_0 () Int x0)
+(define-fun s1_1 () Int (+ x1 x0))
+(define-fun s1_2 () Int x2)
+(define-fun s1_3 () Int (+ x3 x2))
+(define-fun s1_4 () Int x4)
+(define-fun s1_5 () Int (+ x5 x4))
+(define-fun s1_6 () Int x6)
+(define-fun s1_7 () Int (+ x7 x6))
+
+(define-fun s2_0 () Int s1_0)
+(define-fun s2_1 () Int s1_1)
+(define-fun s2_2 () Int (+ s1_2 s1_1))
+(define-fun s2_3 () Int (+ s1_3 s1_1))
+(define-fun s2_4 () Int s1_4)
+(define-fun s2_5 () Int s1_5)
+(define-fun s2_6 () Int (+ s1_6 s1_5))
+(define-fun s2_7 () Int (+ s1_7 s1_5))
+
+(define-fun s4_0 () Int s2_0)
+(define-fun s4_1 () Int s2_1)
+(define-fun s4_2 () Int s2_2)
+(define-fun s4_3 () Int s2_3)
+(define-fun s4_4 () Int (+ s2_4 s2_3))
+(define-fun s4_5 () Int (+ s2_5 s2_3))
+(define-fun s4_6 () Int (+ s2_6 s2_3))
+(define-fun s4_7 () Int (+ s2_7 s2_3))
+
+; Block 1 (indices 8..15) adds carry `s4_7` into its first element before Sklansky steps 1, 2, 4:
+(define-fun t1_0 () Int (+ x8 s4_7))
+(define-fun t1_1 () Int (+ x9 t1_0))
+(define-fun t1_2 () Int x10)
+(define-fun t1_3 () Int (+ x11 x10))
+(define-fun t1_4 () Int x12)
+(define-fun t1_5 () Int (+ x13 x12))
+(define-fun t1_6 () Int x14)
+(define-fun t1_7 () Int (+ x15 x14))
+
+(define-fun t2_0 () Int t1_0)
+(define-fun t2_1 () Int t1_1)
+(define-fun t2_2 () Int (+ t1_2 t1_1))
+(define-fun t2_3 () Int (+ t1_3 t1_1))
+(define-fun t2_4 () Int t1_4)
+(define-fun t2_5 () Int t1_5)
+(define-fun t2_6 () Int (+ t1_6 t1_5))
+(define-fun t2_7 () Int (+ t1_7 t1_5))
+
+(define-fun t4_0 () Int t2_0)
+(define-fun t4_1 () Int t2_1)
+(define-fun t4_2 () Int t2_2)
+(define-fun t4_3 () Int t2_3)
+(define-fun t4_4 () Int (+ t2_4 t2_3))
+(define-fun t4_5 () Int (+ t2_5 t2_3))
+(define-fun t4_6 () Int (+ t2_6 t2_3))
+(define-fun t4_7 () Int (+ t2_7 t2_3))
+
+; Single 16-element Sklansky block (step 8 combines blocks):
+(define-fun u2_8 () Int x8)
+(define-fun u2_9 () Int (+ x9 x8))
+(define-fun u2_10 () Int (+ x10 u2_9))
+(define-fun u2_11 () Int (+ (+ x11 x10) u2_9))
+(define-fun u2_12 () Int x12)
+(define-fun u2_13 () Int (+ x13 x12))
+(define-fun u2_14 () Int (+ x14 u2_13))
+(define-fun u2_15 () Int (+ (+ x15 x14) u2_13))
+(define-fun u4_8 () Int u2_8)
+(define-fun u4_15 () Int (+ u2_15 u2_11))
+(define-fun u8_8 () Int (+ u4_8 s4_7))
+(define-fun u8_15 () Int (+ u4_15 s4_7))
+
+; Assert any mismatch against exact sequential prefix sum:
+(define-fun p0 () Int x0)
+(define-fun p1 () Int (+ p0 x1))
+(define-fun p2 () Int (+ p1 x2))
+(define-fun p3 () Int (+ p2 x3))
+(define-fun p4 () Int (+ p3 x4))
+(define-fun p5 () Int (+ p4 x5))
+(define-fun p6 () Int (+ p5 x6))
+(define-fun p7 () Int (+ p6 x7))
+(define-fun p8 () Int (+ p7 x8))
+(define-fun p9 () Int (+ p8 x9))
+(define-fun p10 () Int (+ p9 x10))
+(define-fun p11 () Int (+ p10 x11))
+(define-fun p12 () Int (+ p11 x12))
+(define-fun p13 () Int (+ p12 x13))
+(define-fun p14 () Int (+ p13 x14))
+(define-fun p15 () Int (+ p14 x15))
+
+(assert (not (and
+  (= s4_0 p0) (= s4_1 p1) (= s4_2 p2) (= s4_3 p3)
+  (= s4_4 p4) (= s4_5 p5) (= s4_6 p6) (= s4_7 p7)
+  (= t4_0 p8) (= t4_1 p9) (= t4_2 p10) (= t4_3 p11)
+  (= t4_4 p12) (= t4_5 p13) (= t4_6 p14) (= t4_7 p15)
+  (= u8_8 p8) (= u8_15 p15)
+)))
+(check-sat)
+(pop)

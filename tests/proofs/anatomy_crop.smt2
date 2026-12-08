@@ -1,0 +1,68 @@
+; Bounds, padding, and window invariants for ct_crop.anatomy_crop and load_anatomy_ct.
+; Every check is in QF_LIA and must return unsat.
+
+(set-logic QF_LIA)
+
+(declare-const shape_i Int)
+(declare-const roi_i Int)
+(declare-const n Int)
+(declare-const roi Int)
+(declare-const raw_start Int)
+(declare-const nz Int)
+(declare-const body_low Int)
+(declare-const lung_low Int)
+(declare-const pad_100 Int)
+(declare-const pad_300 Int)
+
+; 1. Symmetric air padding guarantees padded_i >= roi_i with balanced pad_before/pad_after.
+(push)
+(assert (>= shape_i 1))
+(assert (>= roi_i 1))
+(define-fun deficit () Int (ite (>= roi_i shape_i) (- roi_i shape_i) 0))
+(define-fun pad_before () Int (div deficit 2))
+(define-fun pad_after () Int (- deficit pad_before))
+(define-fun padded_i () Int (+ shape_i pad_before pad_after))
+(assert (not (and (>= padded_i roi_i)
+                  (>= pad_before 0)
+                  (>= pad_after 0)
+                  (<= (- pad_after pad_before) 1)
+                  (<= (- pad_before pad_after) 1))))
+(check-sat)
+(pop)
+
+; 2. Clamped crop start stays within [0, n - roi] whenever n >= roi >= 1.
+(push)
+(assert (>= roi 1))
+(assert (>= n roi))
+(define-fun clamped_hi () Int (ite (<= raw_start (- n roi)) raw_start (- n roi)))
+(define-fun start () Int (ite (>= clamped_hi 0) clamped_hi 0))
+(assert (not (and (>= start 0) (<= (+ start roi) n))))
+(check-sat)
+(pop)
+
+; 3. Abdomen z-window is clipped at body_low and nz - 1 and spans at most pad_300 slices.
+(push)
+(assert (>= nz 1))
+(assert (<= 0 body_low))
+(assert (<= body_low lung_low))
+(assert (< lung_low nz))
+(assert (>= pad_100 0))
+(assert (>= pad_300 1))
+(define-fun high () Int (ite (<= (+ lung_low pad_100) (- nz 1)) (+ lung_low pad_100) (- nz 1)))
+(define-fun raw_low () Int (- (+ high 1) pad_300))
+(define-fun low () Int (ite (>= raw_low body_low) raw_low body_low))
+(assert (<= low high))
+(assert (not (and (>= low body_low)
+                  (< high nz)
+                  (<= (+ (- high low) 1) pad_300))))
+(check-sat)
+(pop)
+
+; 4. Superior-edge fallback crop ends exactly at nz and starts >= 0.
+(push)
+(assert (>= roi 1))
+(assert (>= nz roi))
+(define-fun start_fb () Int (- nz roi))
+(assert (not (and (>= start_fb 0) (= (+ start_fb roi) nz))))
+(check-sat)
+(pop)

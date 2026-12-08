@@ -1,4 +1,4 @@
-"""Physical CT resampling and enclosed-air anatomy crops, independent of runtimes.
+"""Physical CT resampling (Metal) and enclosed-air anatomy crops.
 
 The crop policy follows NVIDIA NV-Reason-CT revision 386b93e (OpenMDW-1.1).
 Spacing/extent arithmetic follows MONAI 1.6.0 (Apache-2.0).
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import cast
 
 import numpy as np
+from medmlx_core.transforms import spacing_grid as _core_spacing_grid
 
 from mlx_reason_ct._host_types import Ndimage, Nibabel
 from mlx_reason_ct.ct_resample import resample_ct
@@ -97,8 +98,7 @@ def spacing_grid(
         of the output grid. Counts follow MONAI's rounded voxel-center extent;
         rounding can leave the last input center beyond the last output center.
     """
-    rzs = affine[:3, :3]
-    original = np.linalg.norm(rzs, axis=0)
+    original = np.linalg.norm(affine[:3, :3], axis=0)
     target = np.asarray(spacing, dtype=np.float64)
     target = np.where(
         (original >= target * (1 - keep_fraction) - 1e-3)
@@ -106,25 +106,8 @@ def spacing_grid(
         original,
         target,
     )
-    zoom_shear = np.linalg.cholesky(rzs.T @ rzs).T
-    destination = np.eye(4)
-    destination[:3, :3] = rzs @ np.linalg.inv(zoom_shear) @ np.diag(target)
-    corners = np.asarray(np.meshgrid(*[(0.0, n - 1.0) for n in shape], indexing="ij"))
-    corners = np.concatenate((corners.reshape(3, -1), np.ones((1, 8))))
-    out_corners = np.linalg.solve(destination, affine) @ corners
-    size: np.ndarray = np.asarray(
-        np.round(np.ptp(out_corners[:3] / out_corners[3], axis=1) + 1), dtype=np.int64
-    )
-    world = affine @ corners
-    for i in range(8):
-        if np.allclose(np.min(out_corners[:3] - out_corners[:3, i : i + 1], axis=1), 0, rtol=1e-3):
-            destination[:3, 3] = world[:3, i]
-            break
-    else:
-        destination[:3, 3] = (
-            rzs @ (np.asarray(shape) / 2) + affine[:3, 3] - destination[:3, :3] @ (size / 2)
-        )
-    return tuple(int(x) for x in size), destination
+    destination, size = _core_spacing_grid(affine, shape, [float(v) for v in target])
+    return size, destination
 
 
 def lung_air_bounds(
@@ -162,10 +145,16 @@ def lung_air_bounds(
     # superior one (ties broken by size), and join others whose gap is at most 40 mm
     # and whose combined z extent stays within 500 mm.
     candidates = np.flatnonzero(sizes >= 0.1 * sizes.max())
+    boxes = ndimage.find_objects(labels)
     summaries: list[tuple[int, int, int, int]] = []
     for component in candidates[candidates != 0]:
-        zs = np.where(labels == component)[2]
-        summaries.append((int(component), int(sizes[component]), int(zs.min()), int(zs.max())))
+        box = boxes[int(component) - 1]
+        if box is None:
+            continue
+        z_slice = box[2]
+        summaries.append(
+            (int(component), int(sizes[component]), int(z_slice.start), int(z_slice.stop) - 1)
+        )
     summaries.sort(key=lambda item: (item[3], item[1]), reverse=True)
     if not summaries:
         return None
@@ -179,15 +168,23 @@ def lung_air_bounds(
             continue
         selected.append(component)
         z_min, z_max = next_low, max(z_max, high)
-    lung = np.isin(labels, selected)
-    zs = np.flatnonzero(lung.any(axis=(0, 1)))
     # Drop air more than 500 mm below the superior edge.
-    low = max(int(zs.min()), int(zs.max()) - max(1, int(np.ceil(500 / spacing[2]))) + 1)
-    lung[:, :, :low] = False
-    zs = np.flatnonzero(lung.any(axis=(0, 1)))
-    if not len(zs) or float(lung.sum()) * float(np.prod(spacing)) / 1000 < 250:
+    low = max(z_min, z_max - max(1, int(np.ceil(500 / spacing[2]))) + 1)
+    if low <= z_min:
+        total_voxels = sum(int(sizes[component]) for component in selected)
+        air_low, air_high = z_min, z_max
+    else:
+        keep = np.zeros(count + 1, dtype=bool)
+        keep[selected] = True
+        sub = keep[labels[:, :, low : z_max + 1]]
+        zs = np.flatnonzero(sub.any(axis=(0, 1)))
+        if not len(zs):
+            return None
+        total_voxels = int(sub.sum())
+        air_low, air_high = low + int(zs.min()), low + int(zs.max())
+    if float(total_voxels) * float(np.prod(spacing)) / 1000 < 250:
         return None
-    return int(body_z.min()), int(zs.min()), int(zs.max())
+    return int(body_z.min()), air_low, air_high
 
 
 def anatomy_crop(
@@ -258,7 +255,7 @@ def load_anatomy_ct(
     spacing: tuple[float, float, float] = (2.0, 2.0, 2.0),
     roi: tuple[int, int, int] = (192, 192, 192),
 ) -> CTCrop:
-    """Read, orient, resample, air-pad and select a CT crop on the CPU.
+    """Read, orient, resample on Metal, air-pad and select a CT crop on CPU.
 
     The volume is reoriented to LPS array axes, resampled to ``spacing`` (mm)
     when its grid differs, padded with -1000 HU to at least ``roi``, and cropped
