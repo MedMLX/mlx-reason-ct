@@ -1,16 +1,18 @@
 <div align="center">
 
-# mlx-reason-ct
+# MLX-Reason-CT
 
 Generate reports and ask questions about 3D chest and abdomen CT, locally on Apple Silicon.
 
-[![PyPI](https://img.shields.io/pypi/v/mlx-reason-ct)](https://pypi.org/project/mlx-reason-ct/)
-[![Python](https://img.shields.io/pypi/pyversions/mlx-reason-ct)](https://pypi.org/project/mlx-reason-ct/)
+[![PyPI](https://img.shields.io/pypi/v/mlx-reason-ct?color=555555)](https://pypi.org/project/mlx-reason-ct/)
+[![Python](https://img.shields.io/pypi/pyversions/mlx-reason-ct?color=555555)](https://pypi.org/project/mlx-reason-ct/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-reason-ct.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-reason-ct/blob/v0.9.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/mlx-reason-ct/blob/v0.9.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/MLX-Reason-CT)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/MLX-Reason-CT)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+
+[Model guide](https://medmlx.org/models/mlx-reason-ct/) · [Weights](https://huggingface.co/MedMLX/MLX-Reason-CT) · [Original model](https://huggingface.co/nvidia/NV-Reason-CT)
 
 <img src="https://raw.githubusercontent.com/MedMLX/mlx-reason-ct/main/docs/example.png" alt="Axial and coronal chest CT beside the report MLX-Reason-CT generated for it" width="100%">
 
