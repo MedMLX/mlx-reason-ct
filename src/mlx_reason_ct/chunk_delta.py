@@ -184,6 +184,47 @@ def _recur_group(
     return mx.concatenate(parts, axis=2), prior
 
 
+@cache
+def _source_cumsum_kernel() -> MetalKernel:
+    """Single-dispatch Sklansky cumsum along axis -1 of length 64 matching ATen order."""
+    return mx.fast.metal_kernel(
+        name="reason_ct_source_cumsum_fp32",
+        input_names=["g"],
+        output_names=["out"],
+        source="""
+        const uint row = threadgroup_position_in_grid.x;
+        const uint t = thread_position_in_threadgroup.x;
+        threadgroup float buf[64];
+        const ulong base = ulong(row) * 64;
+        buf[t] = g[base + t];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint start = 0; start < 64; start += BLOCK) {
+            if (start > 0 && t == start) {
+                buf[start] = buf[start] + buf[start - 1];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint step = 1; step < BLOCK; step *= 2) {
+                float updated = 0.0f;
+                const bool in_block = t >= start && t < start + BLOCK;
+                const uint local_i = t - start;
+                const bool active = in_block && ((local_i % (2 * step)) >= step);
+                if (active) {
+                    const uint src = start + (local_i / (2 * step)) * (2 * step) + step - 1;
+                    updated = buf[t] + buf[src];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (active) {
+                    buf[t] = updated;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        out[base + t] = buf[t];
+        """,
+        compile_options={"math_mode": "safe"},
+    )
+
+
 def source_cumsum(g: Array, *, source_rows: int | None = None) -> Array:
     """ATen CUDA's Sklansky order, including its row-count-dependent block size.
 
@@ -196,20 +237,17 @@ def source_cumsum(g: Array, *, source_rows: int | None = None) -> Array:
     rows = math.prod(g.shape[:-1]) if source_rows is None else source_rows
     threads_log = min(9, max(4, (9 + 6 - (rows - 1).bit_length()) // 2))
     block_size = min(64, 2 << threads_log)
-    output: list[Array] = []
-    previous = mx.zeros(g.shape[:-1], dtype=mx.float32)
-    index = mx.arange(block_size)
-    for start in range(0, 64, block_size):
-        part = g[..., start : start + block_size]
-        part = mx.concatenate([part[..., :1] + previous[..., None], part[..., 1:]], axis=-1)
-        step = 1
-        while step < block_size:
-            source = (index // (2 * step)) * 2 * step + step - 1
-            part = mx.where(index % (2 * step) >= step, part + part[..., source], part)
-            step *= 2
-        previous = part[..., -1]
-        output.append(part)
-    return mx.concatenate(output, axis=-1)
+    total_rows = math.prod(g.shape[:-1])
+    if total_rows == 0:
+        return g
+    return _source_cumsum_kernel()(
+        inputs=[mx.contiguous(g)],
+        template=[("BLOCK", block_size)],
+        grid=(total_rows * 64, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[g.shape],
+        output_dtypes=[mx.float32],
+    )[0]
 
 
 def chunk_delta(
@@ -260,15 +298,16 @@ def chunk_delta(
         valid_end = min(end * 64, length)
         group_padding = end * 64 - valid_end
 
-        def chunks(x: Array, *, repeat_heads: bool = False) -> Array:
+        def chunks(x: Array) -> Array:
             x = x[:, begin * 64 : valid_end]
-            if repeat_heads:
-                x = mx.repeat(x, repeat, axis=2)
             x = mx.transpose(x, (0, 2, 1, 3)).astype(mx.float32)
             x = mx.pad(x, [(0, 0), (0, 0), (0, group_padding), (0, 0)])
-            return mx.reshape(x, (batch, heads, end - begin, 64, x.shape[-1]))
+            return mx.reshape(x, (batch, x.shape[1], end - begin, 64, x.shape[-1]))
 
-        qg, kg, vg = chunks(q, repeat_heads=True), chunks(k, repeat_heads=True), chunks(v)
+        q_base, k_base = chunks(q), chunks(k)
+        qg = q_base if repeat == 1 else mx.repeat(q_base, repeat, axis=1)
+        kg = k_base if repeat == 1 else mx.repeat(k_base, repeat, axis=1)
+        vg = chunks(v)
         bg = chunks(beta[..., None])
         # ATen chooses its scan partition using all logical rows, including the
         # tail group's rows. Keep that choice while materializing one group.
@@ -288,7 +327,9 @@ def chunk_delta(
         q_exp = qg * exp_gg[..., None]
         k_exp = (kg * exponential(gg[..., -1, None] - gg)[..., None]).swapaxes(-1, -2)
         g_end = exponential(gg[..., -1, None, None])
-        attn_qk = (qg @ kg.swapaxes(-1, -2)) * decay
+        qk_base = q_base @ k_base.swapaxes(-1, -2)
+        qk = qk_base if repeat == 1 else mx.repeat(qk_base, repeat, axis=1)
+        attn_qk = qk * decay
         return _recur_group(values, keys, q_exp, k_exp, g_end, attn_qk, prior)
 
     state = state.swapaxes(-1, -2)
