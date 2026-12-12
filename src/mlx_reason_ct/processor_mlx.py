@@ -271,10 +271,16 @@ class Processor:
         )
         if text.count(self.image_token) != 1:
             raise InvalidPromptError("The prompt must contain exactly one CT image marker")
-        expanded = text.replace(self.image_token, self.image_token * int(np.prod(self.grid)))
-        ids = np.asarray(
-            self.tokenizer.encode(expanded, add_special_tokens=False).ids, dtype=np.int64
-        )
+        # The pinned tokenizer treats the image marker as one special token.
+        # Expand its ID once per patch without tokenizing the 24³ copies.
+        tokens = self.tokenizer.encode(text, add_special_tokens=False).ids
+        if tokens.count(self.image_id) != 1:
+            raise InvalidPromptError("The prompt must contain exactly one CT image marker")
+        marker = tokens.index(self.image_id)
+        patches = int(np.prod(self.grid))
+        ids = np.full(len(tokens) + patches - 1, self.image_id, dtype=np.int64)
+        ids[:marker] = tokens[:marker]
+        ids[marker + patches:] = tokens[marker + 1:]
         positions, delta, start = volume_positions(ids, self.image_id, self.grid)
         return VolumePrompt(
             text,

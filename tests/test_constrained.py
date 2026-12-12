@@ -139,7 +139,8 @@ class CountingModel:
         return mx.array(np.asarray(ids, dtype=np.float32)[..., None])
 
     def decode(
-        self, embeddings: Array, positions: Array, cache: DecoderCache | None = None
+        self, embeddings: Array, positions: Array, cache: DecoderCache | None = None,
+        *, exact_prefix: bool = False,
     ) -> tuple[Array, DecoderCache]:
         if cache is None:
             return embeddings, DecoderCache(offset=embeddings.shape[1])

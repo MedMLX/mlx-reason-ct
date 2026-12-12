@@ -188,7 +188,8 @@ class DecoderCache:
     axis is allocated capacity; only ``:offset`` is valid. Attention never sees
     the unused tail. Capacity grows by chunk multiples, without evicting tokens.
     The recurrent state is stored in BF16 for ``source_bfloat16`` and FP32 for
-    ``bfloat16_matmul``; recurrence arithmetic starts in FP32.
+    ``bfloat16_matmul``. An exact prompt snapshot can keep the original BF16
+    values of a bias-free V projection until the next question.
     """
 
     layers: list[dict[str, Array]] = field(default_factory=lambda: [{} for _ in range(32)])
@@ -296,7 +297,7 @@ class NativeModel:
 
     def _ffn_residual(
         self, x: Array, h: Array, rows: int, project: Callable[[Array], Array], *,
-        scale: Array | None = None,
+        scale: Array | None = None, offset: int = 0,
     ) -> Array:
         """Fill a residual destination without retaining a full collection of FFN outputs.
 
@@ -314,18 +315,24 @@ class NativeModel:
                 part = part.astype(mx.float32)
             return residual + scale * part
 
-        if h.shape[1] <= rows:
+        # Keep the last (potentially very short) projection at its original
+        # width when the saved prompt ends inside a feed-forward chunk.
+        first = -(offset % rows)
+        if h.shape[1] <= first + rows:
             return add(project(h), x)
+        spans = [
+            (max(0, origin), min(origin + rows, h.shape[1]))
+            for origin in range(first, h.shape[1], rows)
+        ]
         if self.ffn_output_policy == "concatenate":
             parts: list[Array] = []
-            for start in range(0, h.shape[1], rows):
-                part = project(h[:, start : start + rows])
+            for start, stop in spans:
+                part = project(h[:, start:stop])
                 mx.eval(part)
                 parts.append(part)
             return add(mx.concatenate(parts, axis=1), x)
         result: Array | None = None
-        for start in range(0, h.shape[1], rows):
-            stop = min(start + rows, h.shape[1])
+        for start, stop in spans:
             part = project(h[:, start:stop])
             # Submit the projection boundary without a second blocking wait.
             mx.async_eval(part)
@@ -583,6 +590,19 @@ class NativeModel:
         """
         return _rotary_fp32(x, positions, self.text_inv_freq)
 
+    @staticmethod
+    def _projection_input(x: Array, minimum: int) -> Array:
+        """Keep MLX 0.32.5's full-prompt reduction for narrow BF16 projections.
+
+        With a 2,560-wide input, the 32-column gates need more than 2,560
+        rows and the 1,024-column keys and values need more than 1,024.
+        Padding is confined to the product and never enters attention.
+        """
+        extra = minimum - x.shape[1]
+        if extra <= 0:
+            return x
+        return mx.pad(x.astype(mx.bfloat16), [(0, 0), (0, extra), (0, 0)])
+
     def full_attention(
         self,
         x: Array,
@@ -592,6 +612,7 @@ class NativeModel:
         *,
         cache_offset: int | None = None,
         chunk_size: int = 0,
+        exact_prefix: bool = False,
     ) -> Array:
         """Gated causal attention (16 query heads, 4 KV heads, head dim 256).
 
@@ -605,16 +626,21 @@ class NativeModel:
             mx.reshape(self.linear(x, p + ".q_proj"), (batch, length, 16, 512)), 2, axis=-1
         )
         q = mx.transpose(self.rms(q, p + ".q_norm"), (0, 2, 1, 3))
+        kv = self._projection_input(x, 1025) if exact_prefix else x
         k = mx.transpose(
             self.rms(
-                mx.reshape(self.linear(x, p + ".k_proj"), (batch, length, 4, 256)), p + ".k_norm"
+                mx.reshape(self.linear(kv, p + ".k_proj")[:, :length], (batch, length, 4, 256)),
+                p + ".k_norm",
             ),
             (0, 2, 1, 3),
         )
         v = mx.transpose(
-            mx.reshape(self.linear(x, p + ".v_proj"), (batch, length, 4, 256)), (0, 2, 1, 3)
+            mx.reshape(self.linear(kv, p + ".v_proj")[:, :length], (batch, length, 4, 256)),
+            (0, 2, 1, 3),
         )
         q, k = self.rotary(q, positions), self.rotary(k, positions)
+        if exact_prefix and cache_offset:
+            state["v"] = state["v"].astype(v.dtype)
         offset = 0
         if chunk_size:
             offset = 0 if cache_offset is None else cache_offset
@@ -644,10 +670,15 @@ class NativeModel:
             ),
             (batch, length, -1),
         )
+        # An unbiased V can be stored as its original BF16 product. K
+        # has already gone through FP32 normalization and rotary encoding.
+        if exact_prefix and not cache_offset and p + ".v_proj.bias" not in self.weights:
+            state["v"] = state["v"].astype(mx.bfloat16)
         return self.linear(h * self.sigmoid(mx.reshape(gate, (batch, length, -1))), p + ".o_proj")
 
     def linear_attention(
-        self, x: Array, p: str, state: dict[str, Array], *, prior_tokens: int = 0
+        self, x: Array, p: str, state: dict[str, Array], *, prior_tokens: int = 0,
+        exact_prefix: bool = False,
     ) -> Array:
         """Gated-delta linear attention (16 Q/K heads, 32 value heads, head dim 128).
 
@@ -691,8 +722,9 @@ class NativeModel:
             normalized.append((value * mx.rsqrt(norm + 1e-6)).astype(mx.float32))
         q, k = normalized
         q = q * (128**-0.5)
-        a = self.linear(x, p + ".in_proj_a").astype(mx.float32)
-        beta = self.sigmoid(self.linear(x, p + ".in_proj_b")).astype(mx.float32)
+        gates = self._projection_input(x, 2561) if exact_prefix else x
+        a = self.linear(gates, p + ".in_proj_a")[:, :length].astype(mx.float32)
+        beta = self.sigmoid(self.linear(gates, p + ".in_proj_b")[:, :length]).astype(mx.float32)
         a = a + self.weights[p + ".dt_bias"].astype(mx.float32)
         # ATen Softplus uses log1p(exp(x)) below its explicit threshold of 20.
         logarithm = source_arithmetic.log1p if source_bf16 else mx.log1p
@@ -859,14 +891,16 @@ class NativeModel:
         return _compiled_final_rms(x, w["model.language_model.norm.weight"]), cache
 
     def decode(
-        self, embeddings: Array, positions: Array, cache: DecoderCache | None = None
+        self, embeddings: Array, positions: Array, cache: DecoderCache | None = None,
+        *, exact_prefix: bool = False,
     ) -> tuple[Array, DecoderCache]:
         """Return all final hidden states; callers project only consumed tokens.
 
         ``embeddings`` is ``(B, T, 2560)`` and ``positions`` the matching ``(3, B, T)``
         MRoPE indices. A new cache is created when none is given; otherwise the
         given cache is extended in place and returned with its ``offset`` advanced
-        by ``T``.
+        by ``T``. Set ``exact_prefix`` on both parts of a split fast-BF16 prompt
+        to reproduce the full prompt's matrix products and chunk boundaries.
         """
         if cache is None:
             cache = DecoderCache()
@@ -884,7 +918,8 @@ class NativeModel:
             # linear attention.
             if (i + 1) % 4:
                 h = self.linear_attention(
-                    h, p + ".linear_attn", cache.layers[i], prior_tokens=cache.offset
+                    h, p + ".linear_attn", cache.layers[i], prior_tokens=cache.offset,
+                    exact_prefix=exact_prefix,
                 )
             else:
                 h = self.full_attention(
@@ -894,6 +929,7 @@ class NativeModel:
                     cache.layers[i],
                     cache_offset=cache.offset,
                     chunk_size=cache.kv_chunk_size,
+                    exact_prefix=exact_prefix,
                 )
             x = x + h
             h = self.rms(x, p + ".post_attention_layernorm")
@@ -916,7 +952,9 @@ class NativeModel:
                     source_length=source_length,
                 )
 
-            x = self._ffn_residual(x, h, rows, language_ffn)
+            x = self._ffn_residual(
+                x, h, rows, language_ffn, offset=cache.offset if exact_prefix else 0
+            )
             if not step:
                 mx.eval(x, *cache.layers[i].values())
         cache.offset += embeddings.shape[1]

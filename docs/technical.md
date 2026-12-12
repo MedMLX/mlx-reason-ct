@@ -7,7 +7,7 @@ the published bundle stores them as FP32 only because it was converted that way.
 
 | Profile | CT encoding and prompt | Generated tokens |
 | :--- | :--- | :--- |
-| `fast-bf16` (default) | BF16 matmuls with FP32 accumulation, product rounded to BF16 | FP32 arithmetic on BF16 weights (`bf16_gemv`); FP32 norms, recurrence, attention and caches |
+| `fast-bf16` (default) | BF16 matmuls with FP32 accumulation, product rounded to BF16 | FP32 arithmetic on BF16 weights (`bf16_gemv`), with FP32 norms, recurrence, attention and active decoder caches |
 | `source-bf16` | NVIDIA's BF16 casts and cache boundaries, reproduced by custom Metal kernels | Same source BF16 boundaries |
 
 Version 0.6.0 removed the `float32` and `bfloat16_fp32` profiles. They read the
@@ -35,7 +35,7 @@ structured chest report (13,844 prompt tokens), greedy decoding.
 - Generation runs at about 24 ms per token at this context in both profiles,
   which share the decode path. Each token reads about 9.5 GB (7.2 GB of BF16
   decoder weights, 1.27 GB of LM head, 0.9 GB of FP32 KV cache), about
-  about 400 GB/s, so decoding is bound by memory bandwidth.
+  400 GB/s, so decoding is bound by memory bandwidth.
 
 ## Sessions
 
@@ -46,19 +46,28 @@ and decodes only what follows it.
 
 | `prefill_reuse` | State kept at | Decoded again per question | Kept MLX memory |
 | :--- | :--- | :--- | ---: |
-| `exact` (default) | A multiple of 2,048 tokens, more than 2,560 before the end of the CT | 2,561–4,608 CT tokens and the question | 0.72 GB |
+| `exact` (default) | A multiple of 256 tokens, at least 256 before the end of the CT | 256–511 CT tokens and the question | 0.72 GB |
 | `fast` | The last multiple of 64 tokens before the question | The question, 20–340 tokens | 0.96 GB |
 
-The boundary decides whether two decoder calls repeat the arithmetic of one call
-over the whole prompt. MLX 0.32.5 chooses its Metal matmul kernel from the row
-count, the feed-forward runs in 2,048-row chunks, and the gated-delta recurrence
-runs in 64-token chunks, 16 at a time, with a cumulative-sum partition that the
-source derives from the whole sequence's chunk count (a continuation is told how
-many tokens precede it). At the exact boundary every operation meets the kernel
-and chunking it has in the one-call prefill. A short remainder takes the small-row
-kernels, whose products round differently in rare elements.
+The exact split preserves the 64-token recurrence blocks and the end of each
+2,048-row feed-forward chunk. MLX 0.32.5 selects a matrix kernel by row count.
+On a short continuation, only the key, value and gate projections need padding
+to reproduce the full prompt's rounding. The decoder discards the padding
+before attention. The snapshot stores the original BF16 values of the unbiased
+value projection and widens them to FP32 on reuse. Keys stay in FP32.
 
-Apple M5 Max, MLX 0.32.5 (timings) and 0.32.4 (identity checks):
+On the reference CT, the exact session reuses 13,568 tokens, up from
+10,240. The snapshot shrank from 724 to 720 MB. On the M5 Max with MLX
+0.32.5, all four questions produced the same logits, decoder cache,
+tokens and text as full recomputation. The reference chest report also
+matched exactly, including the prefill logits, decoder cache and all 208
+generated tokens.
+
+### Earlier session measurements
+
+These results used the previous exact split, which repeated 2,561–4,608 CT
+tokens per question. The M5 Max ran MLX 0.32.5 for timings and 0.32.4 for
+the initial identity checks.
 
 - **Exact boundary.** On 15 prompts over two CTs (reports, yes/no questions,
   thinking, history, and tool blocks that start the CT 277–2,377 tokens into the

@@ -22,5 +22,7 @@ class GenerationModel(Protocol):
         embeddings: Array,
         positions: Array,
         cache: DecoderCache | None = None,
+        *,
+        exact_prefix: bool = False,
     ) -> tuple[Array, DecoderCache]: ...
     def logits(self, hidden: Array) -> Array: ...

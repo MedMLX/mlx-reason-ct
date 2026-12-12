@@ -259,6 +259,7 @@ def generate(
         initial = mlx_model.DecoderCache(kv_chunk_size=cache_chunk_size)
     # A prompt too short to reach the first boundary has nothing to keep.
     split = 0 if prefix is None else prefix.boundary(inputs, length)
+    exact_prefix = prefix is not None and not prefix.fast and split > 0
     reused = 0
     if prefix is not None and split:
         if prefix.matches(inputs, split):
@@ -267,13 +268,15 @@ def generate(
         else:
             prefix.clear()
             _, initial = model.decode(
-                embedded(0, split), mx.array(inputs.position_ids[:, :, :split]), initial
+                embedded(0, split), mx.array(inputs.position_ids[:, :, :split]), initial,
+                exact_prefix=exact_prefix,
             )
             mx.eval(*initial.arrays())
             # Stored only once evaluated, so an interrupted prefill leaves no snapshot.
             prefix.store(inputs, split, initial.clone())
     hidden, cache = model.decode(
-        embedded(split, total), mx.array(inputs.position_ids[:, :, split:]), initial
+        embedded(split, total), mx.array(inputs.position_ids[:, :, split:]), initial,
+        exact_prefix=exact_prefix,
     )
     # Only the last position is projected to logits; the prompt-length hidden states
     # are dropped afterwards.
@@ -667,8 +670,8 @@ class CTSession:
     With the ``fast-bf16`` profile the session keeps the decoder state of the
     prompt tokens that every question shares (a tool block and most of the CT),
     0.7 to 1.0 GB, so each call after the first decodes only the rest of its prompt.
-    ``prefill_reuse="exact"`` keeps the state at a 2,048-token boundary and decodes
-    the last 2,561 to 4,608 CT tokens again with the question, which reproduces
+    ``prefill_reuse="exact"`` keeps the state at a 256-token boundary and decodes
+    the last 256 to 511 CT tokens again with the question, which reproduces
     the logits of a whole prefill. ``"fast"`` keeps it at the last 64-token boundary
     and decodes only a few dozen tokens with the question; those few rows take
     other Metal matmul kernels, so logits differ at rounding level. That changed no

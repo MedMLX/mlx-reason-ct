@@ -3,11 +3,11 @@
 NV-Reason-CT's learned weights are BF16 values; the FP32 bundle widens them
 losslessly. Single-token decoding is bound by weight bandwidth, so the decoder
 stores its 2-D language-model weights as BF16 and this kernel widens each element
-to FP32 in registers. The source is MLX 0.32.5's non-transposed ``GEMVKernel``
-(``mlx/backend/metal/kernels/gemv.h``) with only the matrix load type changed, and
-``config`` reproduces that release's ``gemv_axbpy`` tile selection. Products and
-reductions therefore run in MLX's FP32 order: on Metal the outputs were bit-identical
-to ``x @ w.astype(mx.float32).T`` for every decoder and LM-head shape.
+to FP32 in registers. The kernel adapts MLX 0.32.5's non-transposed ``GEMVKernel``
+(``mlx/backend/metal/kernels/gemv.h``). The matrix load type and number of output
+rows per SIMD group can change independently of the FP32 reduction order.
+Metal results match ``x @ w.astype(mx.float32).T`` bit for bit on the decoder
+and LM-head shapes.
 """
 
 from __future__ import annotations
@@ -135,12 +135,15 @@ def _kernel() -> MetalKernel:
 
 
 def config(in_size: int, out_size: int) -> tuple[int, int, int, int, int, int]:
-    """MLX 0.32.5 ``gemv_axbpy`` tiles ``(bm, bn, sm, sn, tm, tn)`` for a row-major matrix."""
+    """Choose row-major tiles ``(bm, bn, sm, sn, tm, tn)`` in MLX's FP32 reduction order."""
     bm, bn, sm, sn, tm, tn = (8 if out_size >= 4096 else 4), 1, 1, 32, 4, 4
     if in_size <= 64:
         bm, sm, sn = 1, 8, 4
     elif in_size >= 16 * out_size:
         bm, bn = 1, 8
+    elif out_size >= 1024 and in_size % (sn * tn) == 0:
+        # Two rows per SIMD group keep more independent reads in flight.
+        bm, tm = 8, 2
     return bm, bn, sm, sn, (1 if out_size < tm else tm), tn
 
 

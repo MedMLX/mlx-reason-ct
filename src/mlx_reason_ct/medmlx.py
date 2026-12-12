@@ -205,7 +205,7 @@ def load_model(
 
     After its first call, a ``fast-bf16`` session decodes only the end of each
     prompt and reuses the state of the tokens before it. ``prefill_reuse="exact"``
-    (default) decodes the last 2,561 to 4,608 CT tokens again with the question and
+    (default) decodes the last 256 to 511 CT tokens again with the question and
     reproduces the logits of a whole prefill; ``"fast"`` decodes a few dozen tokens
     with the question, and its logits differ at rounding level: suited to
     constrained choices and tool calls, while the wording of a long free-text

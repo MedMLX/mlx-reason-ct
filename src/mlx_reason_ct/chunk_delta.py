@@ -36,21 +36,22 @@ def _triangle_kernel() -> MetalKernel:
         uint lane = thread_index_in_simdgroup;
         uint group = simdgroup_index_in_threadgroup;
         uint base = threadgroup_position_in_grid.x * 4096;
-        threadgroup float a[4096];
+        // Stagger column reads across banks. Input and output remain tightly packed.
+        threadgroup float a[64][65];
         threadgroup float updated[64];
-        for (uint j = tid; j < 4096; j += 256) a[j] = input[base + j];
+        for (uint j = tid; j < 4096; j += 256) a[j / 64][j % 64] = input[base + j];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = 1; i < 64; ++i) {
-            for (uint c = group; c < 64; c += 8) {
+            for (uint c = group; c < i; c += 8) {
                 float total = 0.0f;
                 if (i == 1) {
                     // MLX treats the one-element reduction as an identity.
-                    if (c == 0) total = a[64] * a[0];
+                    total = a[1][0] * a[0][0];
                 } else if (i < 32) {
                     uint stripes = min(i, 8u);
-                    if (lane < stripes && c < i) {
+                    if (lane < stripes) {
                         for (uint r = lane; r < i; r += stripes) {
-                            volatile float product = a[i * 64 + r] * a[r * 64 + c];
+                            volatile float product = a[i][r] * a[r][c];
                             total = product + total;
                         }
                     }
@@ -60,21 +61,19 @@ def _triangle_kernel() -> MetalKernel:
                     }
                     total = combined;
                 } else {
-                    if (c < i) {
-                        for (uint r = lane; r < i; r += 32) {
-                            volatile float product = a[i * 64 + r] * a[r * 64 + c];
-                            total = product + total;
-                        }
+                    for (uint r = lane; r < i; r += 32) {
+                        volatile float product = a[i][r] * a[r][c];
+                        total = product + total;
                     }
                     total = simd_sum(total);
                 }
-                if (lane == 0 && c < i) updated[c] = a[i * 64 + c] + total;
+                if (lane == 0) updated[c] = a[i][c] + total;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < i) a[i * 64 + tid] = updated[tid];
+            if (tid < i) a[i][tid] = updated[tid];
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint j = tid; j < 4096; j += 256) output[base + j] = a[j];
+        for (uint j = tid; j < 4096; j += 256) output[base + j] = a[j / 64][j % 64];
         """,
     )
 

@@ -33,15 +33,10 @@ class PromptPrefix:
     token and three-axis-position match is reused; a different tool block rebuilds
     the snapshot.
 
-    The boundary decides whether the two calls repeat the arithmetic of one call
-    over the whole prompt. MLX 0.32.5 picks its Metal matmul kernel from the row
-    count (thin kernels up to 64 rows, split-K up to 1,024 rows or while the input
-    width is at least the row count, a second thin variant below 2,048), the
-    feed-forward runs in 2,048-row chunks, and the recurrence in 64-token chunks
-    evaluated 16 at a time. The exact boundary is a multiple of 2,048 that leaves
-    more than 2,560 tokens to decode, so every operation meets the kernel and
-    chunking of the whole prefill; on the M5 Max and the M1 Max the logits are then
-    bit-identical.
+    The exact boundary leaves at least 256 tokens. That preserves whole 64-token
+    recurrence blocks and keeps both pieces of a split feed-forward chunk above
+    the small-matrix threshold. The decoder pads only the narrow projections
+    whose reduction order still depends on the number of rows.
     The fast boundary is the last multiple of 64: the few remaining rows take the
     small-row kernels, whose products round differently in rare elements.
     """
@@ -54,7 +49,11 @@ class PromptPrefix:
     def boundary(self, inputs: VolumePrompt, image_tokens: int) -> int:
         """Token count to snapshot for ``inputs``, whose CT spans ``image_tokens`` tokens."""
         end = inputs.image_start + image_tokens + 1  # through the CT's closing marker
-        return end // 64 * 64 if self.fast else max(end - 2561, 0) // 2048 * 2048
+        if self.fast:
+            return end // 64 * 64
+        split = end // 256 * 256 - 256
+        # The snapshot itself must use the full-prompt kernels for 2,560-wide inputs.
+        return split if split > 2560 else 0
 
     def matches(self, inputs: VolumePrompt, boundary: int) -> bool:
         """Whether the stored prefill is exactly the first ``boundary`` tokens of ``inputs``."""

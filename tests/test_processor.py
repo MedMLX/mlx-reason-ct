@@ -1,11 +1,11 @@
-"""Admit only processor geometry supported by the native model."""
+"""Verify image geometry and prompt expansion for the native CT model."""
 
 import json
 from pathlib import Path
 
 import pytest
 
-from mlx_reason_ct.errors import InvalidInputError
+from mlx_reason_ct.errors import InvalidInputError, InvalidPromptError
 from mlx_reason_ct.processor_mlx import Processor
 
 
@@ -45,3 +45,32 @@ def test_processor_rejects_unsupported_geometry(tmp_path: Path, field: str, valu
     config_path.write_text(json.dumps(config))
     with pytest.raises(InvalidInputError):
         Processor(tmp_path)
+
+
+def test_prompt_ids_match_the_expanded_template(tmp_path: Path) -> None:
+    """Preserve text on both sides of the image and every 3D patch position."""
+    marker = "<|image_pad|>"
+    special = {
+        "id": 2, "content": marker, "single_word": False, "lstrip": False, "rstrip": False,
+        "normalized": False, "special": True,
+    }
+    (tmp_path / "tokenizer.json").write_text(json.dumps({
+        "added_tokens": [special],
+        "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, marker: 2}, "merges": []},
+    }))
+    (tmp_path / "chat_template.jinja").write_text("aa<|image_pad|>{{messages[0].content[1].text}}")
+    config = tmp_path / "image_processor_3d"
+    config.mkdir()
+    (config / "preprocessor_config.json").write_text(json.dumps({
+        "final_grid_size": [24] * 3, "spatial_size": [192] * 3, "pixdim": [2] * 3,
+    }))
+    processor = Processor(tmp_path)
+    prompt = processor.prompt("bbb", False)
+    expanded = "aa" + marker * 24**3 + "bbb"
+    assert prompt.input_ids.tolist() == [processor.tokenizer.encode(
+        expanded, add_special_tokens=False
+    ).ids]
+    assert prompt.image_start == 2
+    assert prompt.position_ids[:, 0, [2, 2 + 24**3 - 1, 2 + 24**3]].tolist() == [[2, 25, 26]] * 3
+    with pytest.raises(InvalidPromptError, match="one CT image marker"):
+        processor.prompt(marker, False)

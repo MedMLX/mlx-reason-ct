@@ -16,7 +16,7 @@ from mlx_reason_ct._native_types import Array
 from mlx_reason_ct.ct_crop import CTCrop
 from mlx_reason_ct.errors import InvalidInputError, ModelExecutionError
 from mlx_reason_ct.generation_state import PromptPrefix
-from mlx_reason_ct.mlx_model import DecoderCache
+from mlx_reason_ct.mlx_model import DecoderCache, NativeModel
 from mlx_reason_ct.mlx_weights import SHARDS
 from mlx_reason_ct.nifti import load_ct
 from mlx_reason_ct.processor_mlx import VolumePrompt, volume_positions
@@ -81,7 +81,8 @@ class SmallModel:
         return mx.zeros((*ids.shape, 1))
 
     def decode(
-        self, embeddings: Array, positions: Array, cache: DecoderCache | None = None
+        self, embeddings: Array, positions: Array, cache: DecoderCache | None = None,
+        *, exact_prefix: bool = False,
     ) -> tuple[Array, DecoderCache]:
         if cache is None:
             cache = DecoderCache()
@@ -349,7 +350,8 @@ class RunningModel:
         return mx.array(np.asarray(ids, dtype=np.float32)[..., None])
 
     def decode(
-        self, embeddings: Array, positions: Array, cache: DecoderCache | None = None
+        self, embeddings: Array, positions: Array, cache: DecoderCache | None = None,
+        *, exact_prefix: bool = False,
     ) -> tuple[Array, DecoderCache]:
         if cache is None:
             cache = DecoderCache()
@@ -378,6 +380,52 @@ def ct_prompt(before: list[int], after: list[int]) -> VolumePrompt:
         "", ids[None], positions, np.ones_like(ids)[None], (ids == 9).astype(np.int64)[None],
         delta, start,
     )
+
+
+@pytest.mark.parametrize(("chunk_size", "biased"), [(256, False), (0, True)])
+def test_exact_prefix_preserves_attention_and_cache(chunk_size: int, biased: bool) -> None:
+    """A short continuation must preserve every K/V and the question's attention output."""
+    model = object.__new__(NativeModel)
+    model.precision = "bfloat16_matmul"
+    model.accumulate_float32 = True
+    model.text_inv_freq = mx.array(np.linspace(1, 0.001, 32, dtype=np.float32))
+    rng = np.random.default_rng(1941)
+
+    def weight(*shape: int) -> Array:
+        values = rng.standard_normal(shape, dtype=np.float32) * 0.02
+        return mx.array(values).astype(mx.bfloat16)
+
+    model.weights = {
+        "a.q_proj.weight": weight(8192, 2560),
+        "a.k_proj.weight": weight(1024, 2560),
+        "a.v_proj.weight": weight(1024, 2560),
+        "a.o_proj.weight": weight(2560, 4096),
+        "a.q_norm.weight": weight(256),
+        "a.k_norm.weight": weight(256),
+    }
+    if biased:
+        model.weights["a.v_proj.bias"] = weight(1024)
+    split, length = 2816, 3073
+    x = mx.array(rng.standard_normal((1, length, 2560), dtype=np.float32))
+    positions = mx.broadcast_to(mx.arange(length), (3, 1, length))
+    whole: dict[str, Array] = {}
+    expected = model.full_attention(x, "a", positions, whole, chunk_size=chunk_size)
+    saved: dict[str, Array] = {}
+    model.full_attention(
+        x[:, :split], "a", positions[:, :, :split], saved, cache_offset=0,
+        chunk_size=chunk_size, exact_prefix=True,
+    )
+    assert saved["v"].dtype == (mx.float32 if biased else mx.bfloat16)
+    actual = model.full_attention(
+        x[:, split:], "a", positions[:, :, split:], saved, cache_offset=split,
+        chunk_size=chunk_size, exact_prefix=True,
+    )
+    for left, right in ((expected[:, split:], actual), (whole["k"], saved["k"]),
+                        (whole["v"], saved["v"])):
+        assert left.dtype == right.dtype == mx.float32
+        np.testing.assert_array_equal(
+            np.asarray(left).view(np.uint32), np.asarray(right).view(np.uint32)
+        )
 
 
 @pytest.mark.parametrize("fast", [False, True])
