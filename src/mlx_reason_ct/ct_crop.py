@@ -133,19 +133,35 @@ def lung_air_bounds(
     body_z = np.flatnonzero(body.any(axis=(0, 1)))
     if not len(body_z):
         return None
-    air = np.empty(body.shape, dtype=bool)
-    for z in range(body.shape[2]):
-        air[:, :, z] = ndimage.binary_fill_holes(body[:, :, z]) & ~body[:, :, z]
-    labels, count = ndimage.label(air)
-    if not count:
+    # With the default 4-connectivity, a hole is exactly a background
+    # component that touches none of the four edges of its axial slice.
+    air = np.zeros(body.shape, dtype=bool)
+    for z in body_z:
+        islands, n = ndimage.label(~body[:, :, z])
+        enclosed = np.ones(n + 1, dtype=bool)
+        enclosed[0] = False
+        enclosed[islands[0]] = enclosed[islands[-1]] = False
+        enclosed[islands[:, 0]] = enclosed[islands[:, -1]] = False
+        air[:, :, z] = enclosed[islands]
+
+    # Crop to occupied voxels before allocating integer component labels.
+    # Keep the original axis order so equal-size ties resolve identically.
+    zs = np.flatnonzero(air.any(axis=(0, 1)))
+    if not len(zs):
         return None
+    xs = np.flatnonzero(air.any(axis=(1, 2)))
+    ys = np.flatnonzero(air.any(axis=(0, 2)))
+    offset = int(zs[0])
+    labels, count = ndimage.label(
+        air[xs[0] : xs[-1] + 1, ys[0] : ys[-1] + 1, offset : zs[-1] + 1]
+    )
     sizes = np.bincount(labels.ravel())
     sizes[0] = 0
     # Keep air clusters at least a tenth the size of the largest, start from the most
     # superior one (ties broken by size), and join others whose gap is at most 40 mm
     # and whose combined z extent stays within 500 mm.
     candidates = np.flatnonzero(sizes >= 0.1 * sizes.max())
-    boxes = ndimage.find_objects(labels)
+    boxes = ndimage.find_objects(labels, count)
     summaries: list[tuple[int, int, int, int]] = []
     for component in candidates[candidates != 0]:
         box = boxes[int(component) - 1]
@@ -184,7 +200,7 @@ def lung_air_bounds(
         air_low, air_high = low + int(zs.min()), low + int(zs.max())
     if float(total_voxels) * float(np.prod(spacing)) / 1000 < 250:
         return None
-    return int(body_z.min()), air_low, air_high
+    return int(body_z.min()), air_low + offset, air_high + offset
 
 
 def anatomy_crop(

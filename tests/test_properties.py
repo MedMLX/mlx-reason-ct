@@ -417,6 +417,20 @@ def test_lung_air_bounds_matches_reference_scan(seed: int, z_spacing: float) -> 
     )
 
 
+def test_lung_air_bounds_distinguishes_open_and_diagonal_edge_contact() -> None:
+    """Only a four-connected path to an axial edge makes air exterior."""
+    spacing = (10.0, 10.0, 10.0)
+    values = np.full((16, 16, 12), -1000.0, dtype=np.float32)
+    assert lung_air_bounds(values, spacing=spacing) is None
+    values[:, :, 2:] = 0
+    assert lung_air_bounds(values, spacing=spacing) is None
+    values[1:10, 1:10, 4:10] = -500
+    values[0, 0, 4:10] = -1000
+    assert lung_air_bounds(values, spacing=spacing) == (2, 4, 9)
+    values[0, 1, 4:10] = -1000
+    assert lung_air_bounds(values, spacing=spacing) is None
+
+
 @settings(max_examples=25, deadline=None)
 @given(
     shape=st.tuples(
