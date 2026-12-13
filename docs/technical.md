@@ -24,7 +24,9 @@ structured chest report (13,844 prompt tokens), greedy decoding.
 | :--- | ---: | ---: |
 | Prompt prefill, warm, median of 12 fresh processes | 11.89 s | 6.55 s |
 | Full report, `elapsed_s` (load, encode, prefill, 208 tokens), median of 12 runs | 17.9 s | 13.0 s |
-| Peak MLX memory | 12.13 GB | 12.19 GB |
+| Peak MLX memory | 12.13 GB | 11.26 GB |
+
+- In six alternating fresh-process rounds (plus one warm-up round) against `e1023a4` on the reference LUNA16 chest CT, staging prefill projections, slicing linear-attention depthwise convolutions by channel group, compiling elementwise activations, and capping the MLX buffer cache at 2 GiB cut peak MLX memory from 12.19 to 11.26 GB (paired ratio 0.924–0.924, 96.9% interval) and peak process footprint from 22.13 to 13.76 GB (ratio 0.621–0.622), with bit-identical prefill logits (`max_diff = 0.0`), decoder cache, and 208-token report; `elapsed_s` moved from 12.99 to 13.33 s (ratio 1.002–1.050, inconclusive) and wall time from 14.15 to 14.41 s (ratio 0.997–1.041, inconclusive).
 
 - The two profiles generated the same 208 tokens and the same `report.txt`.
 - An abdominal report (`anatomy_region="abdomen"`, whole-body CT, 321 tokens)
@@ -56,12 +58,23 @@ to reproduce the full prompt's rounding. The decoder discards the padding
 before attention. The snapshot stores the original BF16 values of the unbiased
 value projection and widens them to FP32 on reuse. Keys stay in FP32.
 
-On the reference CT, the exact session reuses 13,568 tokens, up from
-10,240. The snapshot shrank from 724 to 720 MB. On the M5 Max with MLX
-0.32.5, all four questions produced the same logits, decoder cache,
-tokens and text as full recomputation. The reference chest report also
-matched exactly, including the prefill logits, decoder cache and all 208
-generated tokens.
+On the reference CT, the exact session now reuses 13,568 tokens in place of
+10,240. The snapshot shrank from 724 to 720 MB. Each fresh process loaded
+the model, generated a three-token answer and repeated a five-token
+follow-up three times. The table gives median wall times on MLX 0.32.5.
+
+| Chip | Alternating pairs | First call | Follow-up | Peak MLX memory on follow-ups |
+| :--- | ---: | ---: | ---: | ---: |
+| M5 Max | 8 | 8.40 → 8.76 s | 1.99 → 0.34 s | 10.84 → 10.42 GB |
+| M1 Max | 6 | 25.41 → 25.21 s | 6.91 → 0.97 s | 10.78 → 10.43 GB |
+
+The M5 Max first call took 4.2% longer at the median. The 99% time ratio
+interval of 1.013–1.082 includes changes below 2%. First-call peak MLX memory
+rose from 10.94 GB on the M5 Max and 10.88 GB on the M1 Max to 11.13 GB on
+both. On each chip, logits, decoder cache, tokens and text matched full
+recomputation for four distinct questions. The reference chest report also
+matched each chip's original output, 208 tokens on the M5 Max and 226 on
+the M1 Max.
 
 ### Earlier session measurements
 
@@ -87,8 +100,8 @@ the initial identity checks.
   reports. In the two reports the wording diverged after a near-tie token
   ("liver masses" against "liver foci"). The first call of a fast session is
   split the same way, so its report can differ from a one-shot run.
-- Peak MLX memory was 11.5 GB for an exact session and 12.2 GB for a fast one,
-  against 12.19 GB one-shot.
+- Peak MLX memory was 10.94 GB for an exact session and 12.2 GB for a fast one,
+  against 11.26 GB one-shot.
 - Time per question in a loaded session after its first report, on the
   reference CT. Each variant ran in six fresh processes, interleaved with the
   others, and timed five calls per process after two untimed ones; the values

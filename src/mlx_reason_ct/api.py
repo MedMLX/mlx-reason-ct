@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -50,6 +51,21 @@ PRECISION_PROFILES: dict[str, str] = {
     "fast-bf16": "bfloat16_matmul",
     "source-bf16": "source_bfloat16",
 }
+# 2 GiB holds one prefill layer's working set without reallocation churn while
+# bounding buffer growth from FP32 shard loading and vision encoding.
+_CACHE_LIMIT_BYTES = 2 << 30
+
+
+@contextmanager
+def _bounded_cache_limit(mx: MlxRuntime) -> Generator[None]:
+    """Cap MLX's reusable buffer cache during generation, keeping any lower caller limit."""
+    previous = mx.set_cache_limit(_CACHE_LIMIT_BYTES)
+    try:
+        if previous < _CACHE_LIMIT_BYTES:
+            mx.set_cache_limit(previous)
+        yield
+    finally:
+        mx.set_cache_limit(previous)
 
 
 def _load_assets(model_dir: Path) -> Processor:
@@ -274,10 +290,14 @@ def generate(
             mx.eval(*initial.arrays())
             # Stored only once evaluated, so an interrupted prefill leaves no snapshot.
             prefix.store(inputs, split, initial.clone())
+    prompt_embeddings = embedded(split, total)
+    if prefix is None:
+        del embedded, embeddings
     hidden, cache = model.decode(
-        embedded(split, total), mx.array(inputs.position_ids[:, :, split:]), initial,
+        prompt_embeddings, mx.array(inputs.position_ids[:, :, split:]), initial,
         exact_prefix=exact_prefix,
     )
+    del prompt_embeddings
     # Only the last position is projected to logits; the prompt-length hidden states
     # are dropped afterwards.
     logit = model.logits(hidden[:, -1:])
@@ -471,23 +491,27 @@ def write_report(
     started = perf_counter()
     mx.reset_peak_memory()
     native_profile = PRECISION_PROFILES[precision]
-    model = _load_model(model_dir, precision=native_profile)
-    features, embeddings = model.vision(mx.array(pixels))
-    if not bool(mx.all(mx.isfinite(embeddings)).item()):
-        raise ModelExecutionError("NV-Reason-CT produced nonfinite image embeddings")
-    # Only the projected embeddings are needed for decoding.
-    del features
-    model.release_vision()
-    tokens, metrics = generate(
-        model,
-        inputs,
-        embeddings,
-        max_new_tokens=max_new_tokens,
-        # Preallocated 256-token KV chunks: concatenating at a ~14k-token CT
-        # context allocates new K/V for every decoded token.
-        cache_chunk_size=256,
-        constraint=constraint,
-    )
+    with _bounded_cache_limit(mx):
+        model = _load_model(model_dir, precision=native_profile)
+        features, embeddings = model.vision(mx.array(pixels))
+        if not bool(mx.all(mx.isfinite(embeddings)).item()):
+            raise ModelExecutionError("NV-Reason-CT produced nonfinite image embeddings")
+        # Only the projected embeddings are needed for decoding.
+        del features
+        model.release_vision()
+        mx.clear_cache()
+        emb_box = [embeddings]
+        del embeddings
+        tokens, metrics = generate(
+            model,
+            inputs,
+            emb_box.pop(),
+            max_new_tokens=max_new_tokens,
+            # Preallocated 256-token KV chunks: concatenating at a ~14k-token CT
+            # context allocates new K/V for every decoded token.
+            cache_chunk_size=256,
+            constraint=constraint,
+        )
     return _finish_report(
         source,
         output_dir,
@@ -735,6 +759,7 @@ class CTSession:
                 raise ModelExecutionError("NV-Reason-CT produced nonfinite image embeddings")
             del features
             model.release_vision()
+            mx.clear_cache()
             if stamp != self._source_stamp():
                 raise InvalidInputError("CT file changed during encoding; load the model again")
             self._prepared = _PreparedCT(
@@ -797,27 +822,34 @@ class CTSession:
             started = perf_counter()
             mx = import_mlx()
             mx.reset_peak_memory()
-            prepared = self._prepare()
-            constraint = None
-            if choices is not None:
-                from mlx_reason_ct.constrained import ChoiceConstraint
+            with _bounded_cache_limit(mx):
+                prepared = self._prepare()
+                constraint = None
+                if choices is not None:
+                    from mlx_reason_ct.constrained import ChoiceConstraint
 
-                constraint = ChoiceConstraint(self._model_dir / "tokenizer.json", choices)
-            inputs = prepared.processor.prompt(
-                question, enable_thinking, resolved_history, tools=tools, tool_history=tool_history
-            )
-            tokens, metrics = generate(
-                prepared.model,
-                inputs,
-                prepared.embeddings,
-                max_new_tokens=max_new_tokens,
-                prefix=self._prefix,
-                cache_chunk_size=self._chunk_size,
-                constraint=constraint,
-                on_token=(
-                    None if on_text is None else text_stream(prepared.processor.decode, on_text)
-                ),
-            )
+                    constraint = ChoiceConstraint(self._model_dir / "tokenizer.json", choices)
+                inputs = prepared.processor.prompt(
+                    question,
+                    enable_thinking,
+                    resolved_history,
+                    tools=tools,
+                    tool_history=tool_history,
+                )
+                tokens, metrics = generate(
+                    prepared.model,
+                    inputs,
+                    prepared.embeddings,
+                    max_new_tokens=max_new_tokens,
+                    prefix=self._prefix,
+                    cache_chunk_size=self._chunk_size,
+                    constraint=constraint,
+                    on_token=(
+                        None
+                        if on_text is None
+                        else text_stream(prepared.processor.decode, on_text)
+                    ),
+                )
             if self._stamp != self._source_stamp():
                 raise InvalidInputError(
                     "CT file changed during generation; load the model for it again"

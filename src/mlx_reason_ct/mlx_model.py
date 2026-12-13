@@ -174,6 +174,17 @@ def _compiled_full_post(
 
 
 _compiled_final_rms = mx.compile(_rms_fp32)
+# One fused kernel: unfused, a prompt-length SiLU holds four FP32 temporaries.
+_compiled_silu = mx.compile(_silu_fp32)
+# One fused kernel: unfused, a prompt-length sigmoid holds three FP32 temporaries.
+_compiled_sigmoid = mx.compile(_sigmoid_fp32)
+
+
+@mx.compile
+def _compiled_linear_gate(h: Array, w_norm: Array, z_bf16: Array) -> Array:
+    fp = h.astype(mx.float32)
+    inverse = mx.rsqrt(mx.mean(fp * fp, axis=-1, keepdims=True) + 1e-6)
+    return fp * inverse * w_norm * _silu_fp32(z_bf16.astype(mx.float32))
 
 
 @dataclass
@@ -350,7 +361,7 @@ class NativeModel:
         if x.dtype == mx.bfloat16:
             return source_arithmetic.silu(x)
         # ATen's SiLU divides directly; x * sigmoid(x) rounds twice in FP32.
-        return _silu_fp32(x)
+        return _compiled_silu(x)
 
     @staticmethod
     def sigmoid(x: Array) -> Array:
@@ -358,7 +369,7 @@ class NativeModel:
         if x.dtype == mx.bfloat16:
             return source_arithmetic.sigmoid(x)
         # ATen computes BF16 activations in opmath FP32, then casts once.
-        return _sigmoid_fp32(x)
+        return _compiled_sigmoid(x)
 
     @staticmethod
     def gelu(x: Array) -> Array:
@@ -622,10 +633,35 @@ class NativeModel:
         gate produced alongside the queries.
         """
         batch, length, _ = x.shape
-        q, gate = mx.split(
-            mx.reshape(self.linear(x, p + ".q_proj"), (batch, length, 16, 512)), 2, axis=-1
-        )
-        q = mx.transpose(self.rms(q, p + ".q_norm"), (0, 2, 1, 3))
+        if (
+            length > 1
+            and self.accumulate_float32
+            and (p + ".q_proj.bias") not in self.weights
+        ):
+            # Materialize the BF16 q/gate projection (half the FP32 footprint) and
+            # finish Q before projecting K/V so transient prompt activations stay bounded.
+            q_gate_bf16 = mx.reshape(
+                x.astype(mx.bfloat16) @ self.weights[p + ".q_proj.weight"].T,
+                (batch, length, 16, 512),
+            )
+            mx.eval(q_gate_bf16)
+            q_raw, gate_bf16 = mx.split(q_gate_bf16, 2, axis=-1)
+            gate = mx.contiguous(gate_bf16)
+            q = self.rotary(
+                mx.transpose(self.rms(q_raw.astype(mx.float32), p + ".q_norm"), (0, 2, 1, 3)),
+                positions,
+            )
+            mx.eval(q, gate)
+            del q_gate_bf16, q_raw, gate_bf16
+        else:
+            q, gate = mx.split(
+                mx.reshape(self.linear(x, p + ".q_proj"), (batch, length, 16, 512)), 2, axis=-1
+            )
+            q = mx.transpose(self.rms(q, p + ".q_norm"), (0, 2, 1, 3))
+            q = self.rotary(q, positions)
+            if length > 1:
+                gate = mx.contiguous(gate)
+                mx.eval(q, gate)
         kv = self._projection_input(x, 1025) if exact_prefix else x
         k = mx.transpose(
             self.rms(
@@ -638,9 +674,11 @@ class NativeModel:
             mx.reshape(self.linear(kv, p + ".v_proj")[:, :length], (batch, length, 4, 256)),
             (0, 2, 1, 3),
         )
-        q, k = self.rotary(q, positions), self.rotary(k, positions)
+        k = self.rotary(k, positions)
         if exact_prefix and cache_offset:
             state["v"] = state["v"].astype(v.dtype)
+        if length > 1:
+            mx.eval(k, v)
         offset = 0
         if chunk_size:
             offset = 0 if cache_offset is None else cache_offset
@@ -670,11 +708,17 @@ class NativeModel:
             ),
             (batch, length, -1),
         )
-        # An unbiased V can be stored as its original BF16 product. K
-        # has already gone through FP32 normalization and rotary encoding.
-        if exact_prefix and not cache_offset and p + ".v_proj.bias" not in self.weights:
-            state["v"] = state["v"].astype(mx.bfloat16)
-        return self.linear(h * self.sigmoid(mx.reshape(gate, (batch, length, -1))), p + ".o_proj")
+        if length > 1:
+            # Only an unbiased V is a directly widened BF16 product. K has
+            # already gone through FP32 normalization and rotary encoding.
+            if exact_prefix and not cache_offset and p + ".v_proj.bias" not in self.weights:
+                state["v"] = state["v"].astype(mx.bfloat16)
+            mx.eval(h, state["k"], state["v"])
+        del q, k, v
+        gate_flat = mx.reshape(gate, (batch, length, -1))
+        if gate_flat.dtype == mx.bfloat16 and self.accumulate_float32:
+            gate_flat = gate_flat.astype(mx.float32)
+        return self.linear(h * self.sigmoid(gate_flat), p + ".o_proj")
 
     def linear_attention(
         self, x: Array, p: str, state: dict[str, Array], *, prior_tokens: int = 0,
@@ -691,24 +735,8 @@ class NativeModel:
         batch, length, _ = x.shape
         source_bf16 = self.precision == "source_bfloat16"
         exponential = source_arithmetic.exp if source_bf16 else mx.exp
-        qkv = self.linear(x, p + ".in_proj_qkv")
-        previous = state.get("conv", mx.zeros((batch, 3, 8192), dtype=qkv.dtype))
-        conv_input = mx.concatenate([previous, qkv], axis=1)
-        state["conv"] = mx.contiguous(conv_input[:, -3:])
-        qkv = self.silu(
-            mx.conv1d(
-                conv_input,
-                mx.transpose(self.weights[p + ".conv1d.weight"].astype(qkv.dtype), (0, 2, 1)),
-                groups=8192,
-            )
-        )
-        q, k, v = mx.split(qkv, [2048, 4096], axis=-1)
-        q, k = mx.reshape(q, (batch, length, 16, 128)), mx.reshape(k, (batch, length, 16, 128))
-        v = mx.reshape(v, (batch, length, 32, 128))
-        if self.accumulate_float32:
-            q, k = q.astype(mx.float32), k.astype(mx.float32)
-        normalized: list[Array] = []
-        for value in (q, k):
+
+        def unit(value: Array) -> Array:
             squared = value * value
             # ATen sums BF16 squares in FP32 opmath, then returns BF16. MLX's
             # BF16 reduction accumulates differently; preserve both cast points.
@@ -719,9 +747,83 @@ class NativeModel:
                 if source_bf16
                 else mx.sum(squared, axis=-1, keepdims=True)
             ).astype(value.dtype)
-            normalized.append((value * mx.rsqrt(norm + 1e-6)).astype(mx.float32))
-        q, k = normalized
-        q = q * (128**-0.5)
+            return (value * mx.rsqrt(norm + 1e-6)).astype(mx.float32)
+
+        if (
+            length > 1
+            and self.accumulate_float32
+            and (p + ".in_proj_qkv.bias") not in self.weights
+        ):
+            # Depthwise conv1d has independent channels, so evaluate Q, K, and V slices
+            # sequentially from the BF16 projection instead of holding 8192 FP32 channels.
+            qkv_bf16 = x.astype(mx.bfloat16) @ self.weights[p + ".in_proj_qkv.weight"].T
+            mx.eval(qkv_bf16)
+            previous = state.get("conv", mx.zeros((batch, 3, 8192), dtype=mx.float32))
+            if length >= 3:
+                state["conv"] = mx.contiguous(qkv_bf16[:, -3:].astype(mx.float32))
+            else:
+                state["conv"] = mx.contiguous(
+                    mx.concatenate([previous, qkv_bf16.astype(mx.float32)], axis=1)[:, -3:]
+                )
+            w_conv = mx.transpose(self.weights[p + ".conv1d.weight"].astype(mx.float32), (0, 2, 1))
+            q_in = mx.concatenate(
+                [previous[:, :, :2048], qkv_bf16[:, :, :2048].astype(mx.float32)], axis=1
+            )
+            q = (
+                unit(
+                    mx.reshape(
+                        self.silu(mx.conv1d(q_in, w_conv[:2048], groups=2048)),
+                        (batch, length, 16, 128),
+                    )
+                )
+                * (128**-0.5)
+            )
+            mx.eval(q, state["conv"])
+            del q_in
+            k_in = mx.concatenate(
+                [previous[:, :, 2048:4096], qkv_bf16[:, :, 2048:4096].astype(mx.float32)], axis=1
+            )
+            k = unit(
+                mx.reshape(
+                    self.silu(mx.conv1d(k_in, w_conv[2048:4096], groups=2048)),
+                    (batch, length, 16, 128),
+                )
+            )
+            mx.eval(k)
+            del k_in
+            v_in = mx.concatenate(
+                [previous[:, :, 4096:8192], qkv_bf16[:, :, 4096:8192].astype(mx.float32)], axis=1
+            )
+            v_conv = mx.conv1d(v_in, w_conv[4096:8192], groups=4096)
+            mx.eval(v_conv)
+            del v_in, qkv_bf16, previous, w_conv
+            v = mx.reshape(self.silu(v_conv), (batch, length, 32, 128))
+            mx.eval(v)
+            del v_conv
+        else:
+            qkv = self.linear(x, p + ".in_proj_qkv")
+            previous = state.get("conv", mx.zeros((batch, 3, 8192), dtype=qkv.dtype))
+            conv_input = mx.concatenate([previous, qkv], axis=1)
+            state["conv"] = mx.contiguous(conv_input[:, -3:])
+            qkv = self.silu(
+                mx.conv1d(
+                    conv_input,
+                    mx.transpose(self.weights[p + ".conv1d.weight"].astype(qkv.dtype), (0, 2, 1)),
+                    groups=8192,
+                )
+            )
+            del conv_input
+            q, k, v = mx.split(qkv, [2048, 4096], axis=-1)
+            q, k = mx.reshape(q, (batch, length, 16, 128)), mx.reshape(k, (batch, length, 16, 128))
+            v = mx.reshape(v, (batch, length, 32, 128))
+            if length > 1:
+                mx.eval(qkv, state["conv"])
+                v = mx.contiguous(v)
+            del qkv
+            if self.accumulate_float32:
+                q, k = q.astype(mx.float32), k.astype(mx.float32)
+            # Normalize inside a function so no reference keeps the squares alive.
+            q, k = unit(q) * (128**-0.5), unit(k)
         gates = self._projection_input(x, 2561) if exact_prefix else x
         a = self.linear(gates, p + ".in_proj_a")[:, :length].astype(mx.float32)
         beta = self.sigmoid(self.linear(gates, p + ".in_proj_b")[:, :length]).astype(mx.float32)
@@ -762,6 +864,19 @@ class NativeModel:
         state["recurrent"] = (
             recurrent.astype(self.dtype) if self.precision == "source_bfloat16" else recurrent
         )
+        if (
+            length > 1
+            and self.accumulate_float32
+            and (p + ".in_proj_z.bias") not in self.weights
+        ):
+            z_bf16 = mx.reshape(
+                x.astype(mx.bfloat16) @ self.weights[p + ".in_proj_z.weight"].T,
+                (batch, length, 32, 128),
+            )
+            h_gated = _compiled_linear_gate(h, self.weights[p + ".norm.weight"], z_bf16)
+            mx.eval(h_gated, state["recurrent"])
+            del h, z_bf16
+            return self.linear(mx.reshape(h_gated, (batch, length, -1)), p + ".out_proj")
         h = h.astype(x.dtype)
         fp = h.astype(mx.float32)
         inverse = (
@@ -932,6 +1047,8 @@ class NativeModel:
                     exact_prefix=exact_prefix,
                 )
             x = x + h
+            if not step:
+                mx.eval(x, *cache.layers[i].values())
             h = self.rms(x, p + ".post_attention_layernorm")
             # Feed-forward rows are evaluated in chunks to bound peak workspace memory:
             # 2048 rows for bfloat16_matmul, 256 for source BF16.

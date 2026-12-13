@@ -450,3 +450,55 @@ def test_kept_prefill_serves_only_prompts_that_start_with_its_tokens(fast: bool)
         reused.append(metrics["reused_prefix_tokens"])
     assert reused[0] == 0 and reused[2] == 0
     assert reused[1] == reused[3] and cast(int, reused[1]) > 0
+
+
+@pytest.mark.parametrize("caller_limit", [512 << 20, 4 << 30], ids=["below_2gib", "above_2gib"])
+def test_generation_bounds_and_restores_caller_cache_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_limit: int
+) -> None:
+    """Respect a lower caller cache limit, cap larger caches, and restore on exit or failure."""
+    source = tmp_path / "ct.nii"
+    write_ct(source)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    observed_limits: list[int] = []
+
+    class RecordingModel(SmallModel):
+        def __init__(self, *, fail: bool) -> None:
+            super().__init__()
+            self._fail = fail
+
+        def vision(self, pixels: Array) -> tuple[Array, Array]:
+            limit = mx.set_cache_limit(caller_limit)
+            mx.set_cache_limit(limit)
+            observed_limits.append(limit)
+            if self._fail:
+                raise ModelExecutionError("injected vision failure")
+            return super().vision(pixels)
+
+    fail_flag = {"value": False}
+
+    def load_assets(model_dir: Path) -> SmallProcessor:
+        return SmallProcessor()
+
+    def load_model(model_dir: Path, *, precision: str) -> RecordingModel:
+        return RecordingModel(fail=fail_flag["value"])
+
+    monkeypatch.setattr(api, "_load_assets", load_assets)
+    monkeypatch.setattr(api, "_load_model", load_model)
+    previous = mx.set_cache_limit(caller_limit)
+    try:
+        api.write_report(
+            source, tmp_path / "out_ok", model_dir=model_dir, anatomy_region=None, max_new_tokens=2
+        )
+        assert mx.set_cache_limit(caller_limit) == caller_limit
+        fail_flag["value"] = True
+        with api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as sess:
+            with pytest.raises(ModelExecutionError, match="injected vision failure"):
+                sess.run(output_dir=tmp_path / "out_fail", max_new_tokens=2)
+        assert mx.set_cache_limit(caller_limit) == caller_limit
+        assert len(observed_limits) == 2
+        expected_cap = min(caller_limit, 2 << 30)
+        assert all(limit == expected_cap for limit in observed_limits)
+    finally:
+        mx.set_cache_limit(previous)

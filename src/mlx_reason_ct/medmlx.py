@@ -21,16 +21,21 @@ from mlx_reason_ct.response import ReportFiles
 if TYPE_CHECKING:
     from mlx_reason_ct.api import CTSession
 
-MODEL: dict[str, str | float] = {
+MODEL: dict[str, object] = {
     "id": "mlx-reason-ct",
     "label": "NV-Reason-CT",
     "task": "report-generation",
     "run": "mlx_reason_ct.medmlx:run",
     "summary": "CT reporting and question answering with NV-Reason-CT on Metal; BF16 weights.",
-    # Measured MLX peaks: 12.19 GB for fast-bf16 chest and abdominal reports,
-    # 12.46 GB for source-bf16. The model resamples every scan to one grid, so
-    # the peak does not grow with the input.
+    # Measured MLX peaks: 11.26 GB for fast-bf16 chest report (12.46 GB for
+    # source-bf16). The model resamples every scan to one grid, so the peak does
+    # not grow with the input.
     "peak_memory_gb": 12.5,
+    "example_arguments": {
+        "image_path": "chest_ct.nii.gz",
+        "output_dir": "reason_ct_out",
+        "anatomy_region": "chest",
+    },
 }
 
 type Region = Literal["chest", "abdomen"] | None
