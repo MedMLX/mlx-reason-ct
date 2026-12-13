@@ -26,6 +26,7 @@ MODEL: dict[str, object] = {
     "label": "NV-Reason-CT",
     "task": "report-generation",
     "run": "mlx_reason_ct.medmlx:run",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "summary": "CT reporting and question answering with NV-Reason-CT on Metal; BF16 weights.",
     # Measured MLX peaks: 11.26 GB for fast-bf16 chest report (12.46 GB for
     # source-bf16). The model resamples every scan to one grid, so the peak does
