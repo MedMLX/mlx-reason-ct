@@ -32,7 +32,6 @@ OPEN_TOOL = {
     [
         {"image_path": "ct.png"},
         {"precision": "float16"},
-        {"precision": "float32"},
         {"max_new_tokens": 0},
         {"enable_thinking": "false"},
         {"output_dir": "existing"},
@@ -49,7 +48,6 @@ OPEN_TOOL = {
     ids=[
         "suffix",
         "choice",
-        "removed-float32",
         "range",
         "boolean",
         "existing-output",

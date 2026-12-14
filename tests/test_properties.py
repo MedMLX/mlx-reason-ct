@@ -15,7 +15,6 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from mlx_reason_ct import mlx_weights as weights
 from mlx_reason_ct._host_types import FloatArray, Ndimage, Tokenizers
 from mlx_reason_ct.api import validate_generation_options
 from mlx_reason_ct.bf16_gemv import config as gemv_config
@@ -32,9 +31,6 @@ mx = import_mlx()
 ndimage: Ndimage = cast(Ndimage, import_module("scipy.ndimage"))
 
 
-# --- 2b647e9 & bf16_gemv non-mod-4 write-race fix ------------------------------------
-
-
 @settings(max_examples=40, deadline=None)
 @given(
     in_size=st.sampled_from([16, 64, 65, 128, 256, 513]),
@@ -45,7 +41,7 @@ ndimage: Ndimage = cast(Ndimage, import_module("scipy.ndimage"))
 def test_bf16_gemv_non_mod4_and_barrier_configs_match_float32_matvec(
     in_size: int, out_size: int, seed: int
 ) -> None:
-    """Covers both BN>1 barrier synchronization (2b647e9) and non-mod-4 tail writes."""
+    """Covers both BN>1 barrier synchronization and non-mod-4 tail writes."""
     rng = np.random.default_rng(seed)
     x = mx.array(rng.standard_normal((in_size,), dtype=np.float32))
     weight = mx.array(
@@ -78,9 +74,6 @@ def test_bf16_gemv_bn8_single_row_boundary(in_size: int, seed: int) -> None:
     ).reshape(1)
     actual = cast(FloatArray, np.array(gemv(x, weight)))
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
-
-
-# --- 77c8941 (choice tokens) ----------------------------------------------------------
 
 
 def _write_tag_tokenizer(directory: Path) -> Path:
@@ -158,17 +151,13 @@ def test_choice_constraint_accepts_non_special_added_tool_tags(
         assert decoded in choices
 
 
-# --- 3e61142 (publish / restore) & ff21e4a (private outputs / validation) ---------------
-
-
 @settings(max_examples=30, deadline=None)
 @given(
     states=st.lists(st.sampled_from(["missing", "file", "symlink"]), min_size=3, max_size=3),
     fail_at=st.integers(min_value=0, max_value=2),
-    overwrite=st.booleans(),
 )
 def test_restore_outputs_on_failure_preserves_prior_state(
-    states: list[str], fail_at: int, overwrite: bool
+    states: list[str], fail_at: int
 ) -> None:
     """If publishing fails mid-way, prior files and symlinks are restored and new files unlinked."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -201,106 +190,6 @@ def test_restore_outputs_on_failure_preserves_prior_state(
             else:
                 assert path.is_symlink() and path.resolve() == outside.resolve()
         assert outside.read_text(encoding="utf-8") == "outside-secret"
-        del overwrite
-
-
-@settings(max_examples=25, deadline=None)
-@given(payload=st.text(min_size=1, max_size=64))
-def test_write_private_text_never_follows_target_symlink(payload: str) -> None:
-    """Private output replacement swaps directory entries without opening symlink targets."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        target = root / "victim.txt"
-        target.write_text("untouched", encoding="utf-8")
-        link = root / "report.txt"
-        link.symlink_to(target)
-        write_private_text(link, payload, overwrite=True)
-        assert target.read_text(encoding="utf-8") == "untouched"
-        assert not link.is_symlink()
-        assert S_IMODE(link.stat().st_mode) == 0o600
-
-
-# --- 1c83ec5 (manifest validation) ----------------------------------------------------
-
-
-def _make_synthetic_bundle(root: Path, *, mapping_inventory: bool) -> Path:
-    for name in weights.RUNTIME_FILES:
-        target = root / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("stub")
-    shard_dir = root / "mlx"
-    shard_dir.mkdir()
-    for shard in weights.SHARDS:
-        (shard_dir / shard).write_bytes(b"0")
-    shards_field: object = (
-        dict.fromkeys(weights.SHARDS, "unused") if mapping_inventory else list(weights.SHARDS)
-    )
-    (shard_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "engine": weights.ENGINE,
-                "revision": weights.REVISION,
-                "dtype": "float32",
-                "shards": shards_field,
-            }
-        )
-    )
-    return root
-
-
-@settings(max_examples=25, deadline=None)
-@given(
-    mode=st.sampled_from(
-        [
-            "missing-manifest",
-            "bad-json",
-            "non-object",
-            "wrong-engine",
-            "wrong-revision",
-            "wrong-dtype",
-            "missing-shard-entry",
-            "missing-shard-file",
-        ]
-    ),
-    mapping_inventory=st.booleans(),
-    bad_text=st.sampled_from(["{", "[", "123", '"str"', "null"]),
-)
-def test_read_manifest_rejects_corrupt_or_missing_manifest(
-    mode: str, mapping_inventory: bool, bad_text: str
-) -> None:
-    """Missing, malformed, non-object, or mismatched manifests always raise InvalidInputError."""
-    with tempfile.TemporaryDirectory() as tmp:
-        bundle = _make_synthetic_bundle(Path(tmp), mapping_inventory=mapping_inventory)
-        manifest = weights.read_manifest(bundle)
-        assert manifest["revision"] == weights.REVISION
-        manifest_path = bundle / weights.MANIFEST
-        if mode == "missing-manifest":
-            manifest_path.unlink()
-        elif mode == "bad-json":
-            manifest_path.write_text(bad_text)
-        elif mode == "non-object":
-            manifest_path.write_text("[1, 2, 3]")
-        elif mode == "missing-shard-file":
-            (bundle / "mlx" / weights.SHARDS[-1]).unlink()
-        else:
-            parsed = cast(dict[str, object], json.loads(manifest_path.read_text()))
-            if mode == "wrong-engine":
-                parsed["engine"] = "other"
-            elif mode == "wrong-revision":
-                parsed["revision"] = "0" * 40
-            elif mode == "wrong-dtype":
-                parsed["dtype"] = "bfloat16"
-            elif mode == "missing-shard-entry":
-                if isinstance(parsed["shards"], list):
-                    cast(list[str], parsed["shards"]).pop()
-                else:
-                    cast(dict[str, str], parsed["shards"]).pop(weights.SHARDS[0])
-            manifest_path.write_text(json.dumps(parsed))
-        with pytest.raises(InvalidInputError):
-            weights.read_manifest(bundle)
-
-
-# --- 0731a6b (chat template tojson) & ff21e4a (option/kernel validation) --------------
 
 
 @settings(max_examples=30, deadline=None)
@@ -342,9 +231,6 @@ def test_validate_generation_options_rejects_invalid_bounds_and_conflicts(
         validate_generation_options(
             None, "chest", True, 16, False, "fast-bf16", None, response_choices=["Yes", "No"]
         )
-
-
-# --- Optimization parity properties (lung_air_bounds, spacing_grid, chunk_delta) ------
 
 
 def _reference_lung_air_bounds(

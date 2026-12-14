@@ -58,7 +58,18 @@ def make_bundle(directory: Path) -> Path:
 
 
 @pytest.mark.parametrize(
-    "corruption", ["shard", "inventory", "revision", "missing-manifest", "manifest-json"]
+    "corruption",
+    [
+        "shard",
+        "inventory",
+        "mapping-inventory",
+        "revision",
+        "engine",
+        "dtype",
+        "missing-manifest",
+        "manifest-json",
+        "non-object",
+    ],
 )
 def test_bundle_rejects_corruption(tmp_path: Path, corruption: str) -> None:
     bundle = make_bundle(tmp_path / "bundle")
@@ -70,10 +81,22 @@ def test_bundle_rejects_corruption(tmp_path: Path, corruption: str) -> None:
         manifest_path.unlink()
     elif corruption == "manifest-json":
         manifest_path.write_text("{")
+    elif corruption == "non-object":
+        manifest_path.write_text("[1, 2, 3]")
     else:
         manifest = json.loads(manifest_path.read_text())
         if corruption == "inventory":
             manifest["shards"].remove("vision.safetensors")
+        elif corruption == "mapping-inventory":
+            shards = dict.fromkeys(weights.SHARDS, "unused")
+            manifest["shards"] = shards
+            manifest_path.write_text(json.dumps(manifest))
+            assert weights.read_manifest(bundle)["revision"] == weights.REVISION
+            shards.pop(weights.SHARDS[0])
+        elif corruption == "engine":
+            manifest["engine"] = "other"
+        elif corruption == "dtype":
+            manifest["dtype"] = "bfloat16"
         else:
             manifest["revision"] = "incorrect"
         manifest_path.write_text(json.dumps(manifest))
