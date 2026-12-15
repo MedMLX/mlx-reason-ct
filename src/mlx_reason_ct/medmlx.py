@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -21,7 +22,7 @@ from mlx_reason_ct.response import ReportFiles
 if TYPE_CHECKING:
     from mlx_reason_ct.api import CTSession
 
-MODEL: dict[str, object] = {
+MODEL: ModelDeclaration = {
     "id": "mlx-reason-ct",
     "label": "NV-Reason-CT",
     "task": "report-generation",
