@@ -8,11 +8,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 from time import perf_counter
 from typing import TYPE_CHECKING, cast
 
-from medmlx_core.files import PathLike, input_file
+from medmlx_core.files import PathLike, input_file, publish
 from medmlx_core.outputs import artifact
 from medmlx_core.weights import model_folder, weights_revision
 
@@ -27,15 +27,19 @@ if TYPE_CHECKING:
     from mlx_reason_ct.ct_crop import CTCrop
     from mlx_reason_ct.mlx_model import DecoderCache, NativeModel
 
-from mlx_reason_ct.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
+from mlx_reason_ct.errors import (
+    AssetNotReadyError,
+    InvalidInputError,
+    InvalidPromptError,
+    ModelExecutionError,
+)
 from mlx_reason_ct.generation_state import PromptPrefix, cache_capacity
 from mlx_reason_ct.mlx_weights import ENGINE, REVISION, require_runtime_assets
 from mlx_reason_ct.processor_mlx import Processor, VolumePrompt, validate_tool_context
 from mlx_reason_ct.response import (
     ReportFiles,
-    restore_outputs_on_failure,
-    save_response,
-    write_private_text,
+    prepare_response,
+    write_private_file,
 )
 from mlx_reason_ct.runtime import host_info, import_mlx
 from mlx_reason_ct.tool_calls import ToolCallError, tool_call_choices
@@ -54,18 +58,21 @@ PRECISION_PROFILES: dict[str, str] = {
 # 2 GiB holds one prefill layer's working set without reallocation churn while
 # bounding buffer growth from FP32 shard loading and vision encoding.
 _CACHE_LIMIT_BYTES = 2 << 30
+# Guard process-global MLX cache limit and peak memory accounting across threads.
+_MLX_EXECUTION_LOCK = RLock()
 
 
 @contextmanager
 def _bounded_cache_limit(mx: MlxRuntime) -> Generator[None]:
     """Cap MLX's reusable buffer cache during generation, keeping any lower caller limit."""
-    previous = mx.set_cache_limit(_CACHE_LIMIT_BYTES)
-    try:
-        if previous < _CACHE_LIMIT_BYTES:
+    with _MLX_EXECUTION_LOCK:
+        previous = mx.set_cache_limit(_CACHE_LIMIT_BYTES)
+        try:
+            if previous < _CACHE_LIMIT_BYTES:
+                mx.set_cache_limit(previous)
+            yield
+        finally:
             mx.set_cache_limit(previous)
-        yield
-    finally:
-        mx.set_cache_limit(previous)
 
 
 def _load_assets(model_dir: Path) -> Processor:
@@ -144,7 +151,15 @@ def validate_generation_options(
     ):
         raise InvalidInputError("enable_thinking and overwrite must be booleans")
     resolved_history = _validate_history(history)
-    declarations, _ = validate_tool_context(tools, tool_history)
+    declarations, tool_turns = validate_tool_context(tools, tool_history)
+    if "<|image_pad|>" in prompt or any(
+        "<|image_pad|>" in turn_q or "<|image_pad|>" in turn_a
+        for turn_q, turn_a in resolved_history
+    ) or any(
+        isinstance(turn.get("content"), str) and "<|image_pad|>" in cast(str, turn["content"])
+        for turn in tool_turns
+    ):
+        raise InvalidPromptError("The prompt must contain exactly one CT image marker")
     if declarations and resolved_history:
         raise InvalidInputError("tools and question/answer history are mutually exclusive")
     if tool_choice is not None:
@@ -324,27 +339,28 @@ def generate(
 
     metrics: dict[str, object] = {}
     if constraint is None:
-        # Unconstrained greedy decoding keeps the chosen token on the GPU and queues
-        # step n + 1 before reading token n, so graph construction overlaps the
-        # previous step. A step queued after the final EOS is discarded; it never
-        # changes emitted tokens.
+        # Unconstrained greedy decoding keeps each token evaluation asynchronous
+        # while always synchronizing Metal before returning or unwinding, and
+        # stops on EOS without queuing an extra decode step into the cache.
         pending = launch(logit)
         fed_bytes = initial_bytes
-        for index in range(max_new_tokens):
-            fed_bytes = cache.nbytes
-            finite, choice = pending
-            if index + 1 < max_new_tokens:
+        try:
+            for index in range(max_new_tokens):
+                finite, choice = pending
+                if not bool(finite.item()):
+                    raise ModelExecutionError("NV-Reason-CT produced nonfinite logits")
+                token = int(cast(int, choice.item()))
+                output.append(token)
+                if on_token is not None:
+                    on_token(token)
+                if token in model.eos_ids or index + 1 == max_new_tokens:
+                    break
+                if len(output) in {1, 8, 32, 128, 256, 512, 1024, 2048, 4096}:
+                    growth.append({"decoded_tokens": len(output), "cache_bytes": cache.nbytes})
+                fed_bytes = cache.nbytes
                 pending = launch(model.logits(feed(mx.reshape(choice, (1, 1)))))
-            if not bool(finite.item()):
-                raise ModelExecutionError("NV-Reason-CT produced nonfinite logits")
-            output.append(int(cast(int, choice.item())))
-            if on_token is not None:
-                on_token(output[-1])
-            if output[-1] in model.eos_ids or index + 1 == max_new_tokens:
-                break
-            if len(output) in {1, 8, 32, 128, 256, 512, 1024, 2048, 4096}:
-                growth.append({"decoded_tokens": len(output), "cache_bytes": cache.nbytes})
-        mx.synchronize()
+        finally:
+            mx.synchronize()
         # The last sampled token is never fed back, so the cache holds one fewer token.
         growth.append({"decoded_tokens": len(output) - 1, "cache_bytes": fed_bytes})
     else:
@@ -488,30 +504,32 @@ def write_report(
         tool_history=tool_history,
     )
     mx = import_mlx()
-    started = perf_counter()
-    mx.reset_peak_memory()
     native_profile = PRECISION_PROFILES[precision]
-    with _bounded_cache_limit(mx):
-        model = _load_model(model_dir, precision=native_profile)
-        features, embeddings = model.vision(mx.array(pixels))
-        if not bool(mx.all(mx.isfinite(embeddings)).item()):
-            raise ModelExecutionError("NV-Reason-CT produced nonfinite image embeddings")
-        # Only the projected embeddings are needed for decoding.
-        del features
-        model.release_vision()
-        mx.clear_cache()
-        emb_box = [embeddings]
-        del embeddings
-        tokens, metrics = generate(
-            model,
-            inputs,
-            emb_box.pop(),
-            max_new_tokens=max_new_tokens,
-            # Preallocated 256-token KV chunks: concatenating at a ~14k-token CT
-            # context allocates new K/V for every decoded token.
-            cache_chunk_size=256,
-            constraint=constraint,
-        )
+    with _MLX_EXECUTION_LOCK:
+        started = perf_counter()
+        mx.reset_peak_memory()
+        with _bounded_cache_limit(mx):
+            model = _load_model(model_dir, precision=native_profile)
+            features, embeddings = model.vision(mx.array(pixels))
+            if not bool(mx.all(mx.isfinite(embeddings)).item()):
+                raise ModelExecutionError("NV-Reason-CT produced nonfinite image embeddings")
+            # Only the projected embeddings are needed for decoding.
+            del features
+            model.release_vision()
+            mx.clear_cache()
+            emb_box = [embeddings]
+            del embeddings
+            tokens, metrics = generate(
+                model,
+                inputs,
+                emb_box.pop(),
+                max_new_tokens=max_new_tokens,
+                # Preallocated 256-token KV chunks: concatenating at a ~14k-token CT
+                # context allocates new K/V for every decoded token.
+                cache_chunk_size=256,
+                constraint=constraint,
+            )
+        peak_mlx_memory_bytes = int(mx.get_peak_memory())
     return _finish_report(
         source,
         output_dir,
@@ -521,7 +539,7 @@ def write_report(
         crop,
         tokens,
         metrics,
-        mx=mx,
+        peak_mlx_memory_bytes=peak_mlx_memory_bytes,
         started=started,
         precision=precision,
         anatomy_region=anatomy_region,
@@ -543,7 +561,7 @@ def _finish_report(
     tokens: list[int],
     metrics: dict[str, object],
     *,
-    mx: MlxRuntime,
+    peak_mlx_memory_bytes: int,
     started: float,
     precision: str,
     anatomy_region: str | None,
@@ -558,7 +576,7 @@ def _finish_report(
     metrics.update(
         {
             "elapsed_s": round(perf_counter() - started, 4),
-            "peak_mlx_memory_bytes": int(mx.get_peak_memory()),
+            "peak_mlx_memory_bytes": peak_mlx_memory_bytes,
             "precision": precision,
             "learned_weight_dtype": str(model.dtype),
             "decoder_arithmetic": {"source-bf16": "bfloat16", "fast-bf16": "bfloat16_matmul"}[
@@ -571,7 +589,6 @@ def _finish_report(
         }
     )
     files.require_writable(overwrite=overwrite)
-    output_dir.mkdir(parents=True, exist_ok=True)
     result: dict[str, object] = {
         "schema_version": 1,
         "schema": "nv_reason_ct_mlx.run.v1",
@@ -592,24 +609,23 @@ def _finish_report(
     report_path = Path(outputs["report"])
     response_path = Path(outputs["response"])
     run_path = Path(outputs["metadata"])
-    incomplete: ModelExecutionError | None = None
-    with restore_outputs_on_failure((report_path, response_path, run_path)) as published:
-        try:
-            save_response(
-                output_dir,
-                processor.decode(tokens),
-                metrics,
-                overwrite=overwrite,
-                literal=literal_response,
-                tools=tools,
-            )
-        except ModelExecutionError as error:
-            # An incomplete generation intentionally retains all three failed-run files.
-            result.update(status="failed", error=str(error))
-            incomplete = error
-        published.extend((report_path, response_path))
-        write_private_text(run_path, json.dumps(result, indent=2) + "\n", overwrite=overwrite)
-        published.append(run_path)
+    report_text, response_content, incomplete = prepare_response(
+        processor.decode(tokens),
+        metrics,
+        literal=literal_response,
+        tools=tools,
+    )
+    if incomplete is not None:
+        # An incomplete generation intentionally retains all three failed-run files.
+        result.update(status="failed", error=str(incomplete))
+    run_content = json.dumps(result, indent=2, allow_nan=False) + "\n"
+    publish(
+        {
+            report_path: lambda staged: write_private_file(staged, report_text),
+            response_path: lambda staged: write_private_file(staged, response_content),
+            run_path: lambda staged: write_private_file(staged, run_content),
+        }
+    )
     if incomplete is not None:
         raise incomplete
     return result
@@ -620,11 +636,13 @@ def text_stream(
 ) -> Callable[[int], None]:
     """Return a token callback that passes ``on_text`` each new piece of decoded text.
 
-    The whole sequence is decoded again at every token, because a token's text can
-    depend on its neighbors. A character whose bytes span several tokens decodes to
-    U+FFFD until the last one arrives, so text ending in it is held back; the
-    pieces delivered concatenate to a prefix of the final ``decode`` result.
+    Native :class:`Processor` decoders stream incrementally via ``DecodeStream`` in
+    O(1) time per token. Custom ``decode`` callables re-decode the accumulated tokens
+    and recover via longest common prefix if a later token changes earlier text.
     """
+    owner = getattr(decode, "__self__", None)
+    if isinstance(owner, Processor) and decode == owner.decode:
+        return owner.stream(on_text)
     tokens: list[int] = []
     sent = ""
 
@@ -632,9 +650,18 @@ def text_stream(
         nonlocal sent
         tokens.append(token)
         text = decode(tokens)
-        if text.endswith("\ufffd") or not text.startswith(sent) or text == sent:
+        if text.endswith("\ufffd") or text == sent:
             return
-        on_text(text[len(sent) :])
+        if text.startswith(sent):
+            on_text(text[len(sent) :])
+            sent = text
+            return
+        common = 0
+        limit = min(len(sent), len(text))
+        while common < limit and sent[common] == text[common]:
+            common += 1
+        if common < len(text):
+            on_text(text[common:])
         sent = text
 
     return on_token
@@ -643,7 +670,7 @@ def text_stream(
 def ct_file(image_path: PathLike) -> Path:
     """Return the absolute CT path, refusing anything but an existing NIfTI file."""
     image = input_file("image_path", image_path).resolve()
-    if not image.name.endswith((".nii", ".nii.gz")):
+    if not image.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError(f"image_path must be a NIfTI CT file (.nii or .nii.gz): {image}")
     return image
 
@@ -819,37 +846,39 @@ class CTSession:
             directory = Path(output_dir).expanduser().resolve()
             files = ReportFiles(directory)
             files.require_writable(overwrite=overwrite)
-            started = perf_counter()
             mx = import_mlx()
-            mx.reset_peak_memory()
-            with _bounded_cache_limit(mx):
-                prepared = self._prepare()
-                constraint = None
-                if choices is not None:
-                    from mlx_reason_ct.constrained import ChoiceConstraint
+            with _MLX_EXECUTION_LOCK:
+                started = perf_counter()
+                mx.reset_peak_memory()
+                with _bounded_cache_limit(mx):
+                    prepared = self._prepare()
+                    constraint = None
+                    if choices is not None:
+                        from mlx_reason_ct.constrained import ChoiceConstraint
 
-                    constraint = ChoiceConstraint(self._model_dir / "tokenizer.json", choices)
-                inputs = prepared.processor.prompt(
-                    question,
-                    enable_thinking,
-                    resolved_history,
-                    tools=tools,
-                    tool_history=tool_history,
-                )
-                tokens, metrics = generate(
-                    prepared.model,
-                    inputs,
-                    prepared.embeddings,
-                    max_new_tokens=max_new_tokens,
-                    prefix=self._prefix,
-                    cache_chunk_size=self._chunk_size,
-                    constraint=constraint,
-                    on_token=(
-                        None
-                        if on_text is None
-                        else text_stream(prepared.processor.decode, on_text)
-                    ),
-                )
+                        constraint = ChoiceConstraint(self._model_dir / "tokenizer.json", choices)
+                    inputs = prepared.processor.prompt(
+                        question,
+                        enable_thinking,
+                        resolved_history,
+                        tools=tools,
+                        tool_history=tool_history,
+                    )
+                    tokens, metrics = generate(
+                        prepared.model,
+                        inputs,
+                        prepared.embeddings,
+                        max_new_tokens=max_new_tokens,
+                        prefix=self._prefix,
+                        cache_chunk_size=self._chunk_size,
+                        constraint=constraint,
+                        on_token=(
+                            None
+                            if on_text is None
+                            else text_stream(prepared.processor.decode, on_text)
+                        ),
+                    )
+                peak_mlx_memory_bytes = int(mx.get_peak_memory())
             if self._stamp != self._source_stamp():
                 raise InvalidInputError(
                     "CT file changed during generation; load the model for it again"
@@ -863,7 +892,7 @@ class CTSession:
                 prepared.crop,
                 tokens,
                 metrics,
-                mx=mx,
+                peak_mlx_memory_bytes=peak_mlx_memory_bytes,
                 started=started,
                 precision=self._precision,
                 anatomy_region=self._anatomy_region,

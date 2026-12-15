@@ -83,5 +83,9 @@ class TokenizerFactory(Protocol):
     def from_file(self, path: str) -> TokenizerContract: ...
 
 
+class DecodeStreamContract(Protocol):
+    def step(self, tokenizer: TokenizerContract, id: int) -> str | None: ...
+
+
 class Tokenizers(Protocol):
     Tokenizer: TokenizerFactory

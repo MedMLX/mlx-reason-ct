@@ -41,14 +41,18 @@ def special_token_ids(tokenizer_path: Path) -> frozenset[int]:
 
 @lru_cache(maxsize=1)
 def _vocabulary(
-    path: Path, modified_ns: int, n_vocab: int, eos_ids: tuple[int, ...]
+    path: Path,
+    stamp: tuple[int, int, int, int, int],
+    n_vocab: int,
+    eos_ids: tuple[int, ...],
 ) -> tuple[LLTokenizer, frozenset[int]]:
     """LLGuidance's tokenizer and the special IDs of one ``tokenizer.json``.
 
     Loading takes most of a second for the checkpoint's vocabulary, so the last
-    one stays loaded for the next constraint; ``modified_ns`` retires it when the
-    file is replaced.
+    one stays loaded for the next constraint; ``stamp`` retires it when the
+    file is replaced even if size or mtime is preserved.
     """
+    del stamp
     from llguidance import LLTokenizer
 
     tokenizer = LLTokenizer(str(path), n_vocab=n_vocab, eos_token=list(eos_ids))
@@ -102,9 +106,9 @@ class ChoiceConstraint:
         """Tokenize the choices and build their grammar on first use."""
         if self._matcher is not None:
             return self._matcher
-        tokenizer, special = _vocabulary(
-            self._path, self._path.stat().st_mtime_ns, vocabulary, eos_ids
-        )
+        stat = self._path.stat()
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        tokenizer, special = _vocabulary(self._path, stamp, vocabulary, eos_ids)
         alternatives: list[str] = []
         for choice in self.choices:
             ids = tokenizer.tokenize_str(choice, parse_special=True)
@@ -136,7 +140,8 @@ class ChoiceConstraint:
 
     def _legal(self, matcher: LLMatcher, vocabulary: int) -> list[int]:
         """IDs the grammar permits next, ascending."""
-        mask = np.frombuffer(matcher.compute_logit_bias(), dtype=np.uint8) == 200
+        # compute_logit_bias yields one byte per token: 0 when disallowed, nonzero when permitted.
+        mask = np.frombuffer(matcher.compute_logit_bias(), dtype=np.uint8) != 0
         if matcher.is_error() or len(mask) != vocabulary or not np.any(mask):
             raise ModelExecutionError(f"Invalid constrained-token mask: {matcher.get_error()}")
         return cast(list[int], np.flatnonzero(mask).tolist())

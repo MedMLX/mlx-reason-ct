@@ -231,7 +231,7 @@ def anatomy_crop(
     centers = [(values.shape[i] - 1) / 2 for i in range(3)]
     if region is None:
         start = [
-            max(0, min(int(round(c - r / 2)), n - r))
+            max(0, min(round(c - r / 2), n - r))
             for c, r, n in zip(centers, roi, values.shape, strict=True)
         ]
         return tuple(start), None
@@ -251,7 +251,7 @@ def anatomy_crop(
     if bounds is not None:
         centers[2] = (bounds[0] + bounds[1]) / 2
     start = [
-        max(0, min(int(round(c - r / 2)), n - r))
+        max(0, min(round(c - r / 2), n - r))
         for c, r, n in zip(centers, roi, values.shape, strict=True)
     ]
     if bounds is None:

@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -235,3 +236,52 @@ def test_added_token_that_decoding_keeps_is_a_valid_choice(tmp_path: Path) -> No
         for values in ([9, 0, 1, 0], [0, 9, 1, 0], [0, 0, 1, 9])
     ]
     assert selected == [2, 0, 3]
+
+
+def test_vocabulary_cache_invalidates_when_ctime_changes_with_preserved_size_and_mtime(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "tokenizer.json"
+
+    def make_doc(a_id: int, b_id: int) -> str:
+        return json.dumps(
+            {
+                "version": "1.0",
+                "added_tokens": [
+                    {
+                        "id": 2,
+                        "content": "[EOS]",
+                        "single_word": False,
+                        "lstrip": False,
+                        "rstrip": False,
+                        "normalized": False,
+                        "special": True,
+                    }
+                ],
+                "decoder": {
+                    "type": "ByteLevel",
+                    "add_prefix_space": True,
+                    "trim_offsets": True,
+                    "use_regex": True,
+                },
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"a": a_id, "b": b_id, "[EOS]": 2},
+                    "merges": [],
+                },
+            }
+        )
+
+    path.write_text(make_doc(0, 1))
+    original = path.stat()
+    first = ChoiceConstraint(path, ["a"])
+    assert first.sample(mx.array([9.0, 9.0, 0.0], dtype=mx.float32), (2,)) == 0
+
+    path.write_text(make_doc(1, 0))
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    updated = path.stat()
+    assert updated.st_size == original.st_size
+    assert updated.st_mtime_ns == original.st_mtime_ns
+
+    second = ChoiceConstraint(path, ["a"])
+    assert second.sample(mx.array([9.0, 9.0, 0.0], dtype=mx.float32), (2,)) == 1

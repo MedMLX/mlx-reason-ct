@@ -5,12 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import tempfile
-from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from medmlx_core.files import publish
 
 from mlx_reason_ct._payloads import JsonValue
 from mlx_reason_ct.errors import InvalidInputError, ModelExecutionError
@@ -48,66 +47,11 @@ class ReportFiles:
                 raise InvalidInputError(f"Output exists: {path}; pass overwrite=true to replace it")
 
 
-def write_private_text(path: Path, content: str, *, overwrite: bool) -> None:
-    """Publish one private output without following a target symlink.
-
-    The temporary file is created in the destination directory with mode 0600.
-    Linking gives no-overwrite writes an atomic existence check; replacement
-    swaps the directory entry without opening the prior target.
-    """
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False
-        ) as file:
-            temporary = Path(file.name)
-            file.write(content)
-        if overwrite:
-            os.replace(temporary, path)
-        else:
-            try:
-                os.link(temporary, path)
-            except FileExistsError as error:
-                raise InvalidInputError(
-                    f"Output exists: {path}; pass overwrite=true to replace it"
-                ) from error
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-@contextmanager
-def restore_outputs_on_failure(paths: Sequence[Path]) -> Generator[list[Path]]:
-    """Restore previously published paths if a later file write fails."""
-    recovery = Path(tempfile.mkdtemp(prefix=".mlx-reason-ct-backup-", dir=paths[0].parent))
-    cleanup = True
-    try:
-        backups: dict[Path, Path] = {}
-        for index, path in enumerate(paths):
-            if path.exists() or path.is_symlink():
-                backup = recovery / str(index)
-                os.link(path, backup, follow_symlinks=False)
-                backups[path] = backup
-        published: list[Path] = []
-        try:
-            yield published
-        except BaseException:
-            try:
-                for path in reversed(published):
-                    backup = backups.get(path)
-                    if backup is None:
-                        path.unlink(missing_ok=True)
-                    else:
-                        os.replace(backup, path)
-            except OSError as error:
-                cleanup = False
-                raise OSError(
-                    f"Cannot restore report files; backups retained at {recovery}"
-                ) from error
-            raise
-    finally:
-        if cleanup:
-            shutil.rmtree(recovery)
+def write_private_file(path: Path, content: str) -> None:
+    """Write ``content`` to a staged path with mode 0600 for :func:`medmlx_core.files.publish`."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        file.write(content)
 
 
 def split_thinking(response: str) -> tuple[str | None, str]:
@@ -121,6 +65,42 @@ def split_thinking(response: str) -> tuple[str | None, str]:
         return None, response
     reasoning, answer = response.split(THINK_END, 1)
     return reasoning.strip(), answer.strip()
+
+
+def prepare_response(
+    response: str,
+    metrics: Mapping[str, object],
+    *,
+    literal: bool = False,
+    tools: Sequence[Mapping[str, JsonValue]] = (),
+) -> tuple[str, str, ModelExecutionError | None]:
+    """Format ``report.txt``, ``model_response.json``, and any incomplete-response error."""
+    thinking, report = (None, response) if literal else split_thinking(response)
+    if not literal:
+        report = re.sub(r"\s*<answer>\s*</answer>\s*$", "", report)
+    record: dict[str, object] = {"schema_version": 1, "report": report}
+    if thinking is not None:
+        record["thinking"] = thinking
+    labels = None if literal else re.search(r"<answer>([^<]*)</answer>\s*$", report)
+    if labels is not None:
+        record["labels"] = [label.strip() for label in labels[1].split(",") if label.strip()]
+    if tools:
+        try:
+            record["tool_calls"] = parse_tool_calls(report, tools)[1]
+        except ToolCallError as error:
+            record.update(tool_calls=[], tool_call_error=str(error))
+    record.update(requires_human_review=True, generation=metrics)
+    response_content = json.dumps(record, indent=2, allow_nan=False) + "\n"
+    complete = bool(report.strip()) and bool(metrics["terminated_by_eos"])
+    incomplete = (
+        None
+        if complete
+        else ModelExecutionError(
+            "NV-Reason-CT returned an empty or incomplete response. "
+            "Partial output was retained; increase max_new_tokens for a truncated response."
+        )
+    )
+    return report + "\n", response_content, incomplete
 
 
 def save_response(
@@ -155,34 +135,20 @@ def save_response(
         ModelExecutionError: the answer is empty or generation did not end at an
             EOS token. Both files are written before this is raised.
     """
-    outputs = ReportFiles(output_dir).outputs()
+    files = ReportFiles(output_dir)
+    files.require_writable(overwrite=overwrite)
+    outputs = files.outputs()
     report_path = Path(outputs["report"])
     response_path = Path(outputs["response"])
-    thinking, report = (None, response) if literal else split_thinking(response)
-    if not literal:
-        report = re.sub(r"\s*<answer>\s*</answer>\s*$", "", report)
-    record: dict[str, object] = {"schema_version": 1, "report": report}
-    if thinking is not None:
-        record["thinking"] = thinking
-    labels = None if literal else re.search(r"<answer>([^<]*)</answer>\s*$", report)
-    if labels is not None:
-        record["labels"] = [label.strip() for label in labels[1].split(",") if label.strip()]
-    if tools:
-        try:
-            record["tool_calls"] = parse_tool_calls(report, tools)[1]
-        except ToolCallError as error:
-            record.update(tool_calls=[], tool_call_error=str(error))
-    record.update(requires_human_review=True, generation=metrics)
-    response_content = json.dumps(record, indent=2) + "\n"
-    complete = bool(report.strip()) and bool(metrics["terminated_by_eos"])
-    with restore_outputs_on_failure((report_path, response_path)) as published:
-        write_private_text(report_path, report + "\n", overwrite=overwrite)
-        published.append(report_path)
-        write_private_text(response_path, response_content, overwrite=overwrite)
-        published.append(response_path)
-    if not complete:
-        raise ModelExecutionError(
-            "NV-Reason-CT returned an empty or incomplete response. "
-            "Partial output was retained; increase max_new_tokens for a truncated response."
-        )
+    report_text, response_content, incomplete = prepare_response(
+        response, metrics, literal=literal, tools=tools
+    )
+    publish(
+        {
+            report_path: lambda staged: write_private_file(staged, report_text),
+            response_path: lambda staged: write_private_file(staged, response_content),
+        }
+    )
+    if incomplete is not None:
+        raise incomplete
     return {"report": str(report_path), "response": str(response_path)}

@@ -8,7 +8,7 @@ __version__ = "0.9.1"
 if TYPE_CHECKING:
     from mlx_reason_ct.medmlx import load_model, run
 
-__all__ = ["run", "load_model"]
+__all__ = ["load_model", "run"]
 
 
 def __getattr__(name: str) -> object:

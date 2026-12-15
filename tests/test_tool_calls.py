@@ -7,7 +7,7 @@ import pytest
 
 from mlx_reason_ct._payloads import JsonValue
 from mlx_reason_ct.response import save_response
-from mlx_reason_ct.tool_calls import tool_call_choices
+from mlx_reason_ct.tool_calls import ToolCallError, parse_tool_calls, tool_call_choices
 
 TOOLS: list[dict[str, JsonValue]] = [
     {
@@ -135,3 +135,63 @@ def test_required_tool_choice_offers_each_enumerated_call_in_native_syntax() -> 
         "<tool_call>\n<function=segment_organ>\n<parameter=organ>\nleft lung\n</parameter>\n"
         "</function>\n</tool_call>",
     ]
+
+
+@pytest.mark.parametrize("bad_number", ["NaN", "Infinity", "-Infinity"])
+def test_numeric_parameters_reject_nonfinite_json_constants(bad_number: str) -> None:
+    text = (
+        "<tool_call>\n<function=segment_organ>\n"
+        "<parameter=organ>\nliver\n</parameter>\n"
+        f"<parameter=margin_mm>\n{bad_number}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    with pytest.raises(ToolCallError, match="JSON number"):
+        parse_tool_calls(text, TOOLS)
+
+
+def test_enum_matching_separates_booleans_from_numbers_and_supports_untyped_enums() -> None:
+    enum_tools: list[dict[str, JsonValue]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "set_level",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"level": {"enum": [0, 1]}},
+                    "required": ["level"],
+                },
+            },
+        }
+    ]
+    _, calls = parse_tool_calls(
+        "<tool_call>\n<function=set_level>\n<parameter=level>\n1\n</parameter>\n"
+        "</function>\n</tool_call>",
+        enum_tools,
+    )
+    assert calls == [{"name": "set_level", "arguments": {"level": 1}}]
+    for raw in ("true", "false", "2"):
+        with pytest.raises(ToolCallError, match="must be one of"):
+            parse_tool_calls(
+                f"<tool_call>\n<function=set_level>\n<parameter=level>\n{raw}\n</parameter>\n"
+                "</function>\n</tool_call>",
+                enum_tools,
+            )
+
+
+def test_tool_call_choices_caps_combinatorial_enumeration() -> None:
+    flags: dict[str, JsonValue] = {f"f{i}": {"type": "boolean"} for i in range(7)}
+    wide_tools: list[dict[str, JsonValue]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "configure",
+                "parameters": {
+                    "type": "object",
+                    "properties": flags,
+                    "required": list(flags),
+                },
+            },
+        }
+    ]
+    with pytest.raises(ToolCallError, match="64-choice limit"):
+        tool_call_choices(wide_tools)

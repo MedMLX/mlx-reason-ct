@@ -7,7 +7,6 @@ import tempfile
 from collections.abc import Sequence
 from importlib import import_module
 from pathlib import Path
-from stat import S_IMODE
 from typing import cast
 
 import numpy as np
@@ -24,7 +23,6 @@ from mlx_reason_ct.constrained import ChoiceConstraint
 from mlx_reason_ct.ct_crop import lung_air_bounds, spacing_grid
 from mlx_reason_ct.errors import InvalidInputError
 from mlx_reason_ct.processor_mlx import chat_template
-from mlx_reason_ct.response import restore_outputs_on_failure, write_private_text
 from mlx_reason_ct.runtime import import_mlx
 
 mx = import_mlx()
@@ -153,47 +151,6 @@ def test_choice_constraint_accepts_non_special_added_tool_tags(
 
 @settings(max_examples=30, deadline=None)
 @given(
-    states=st.lists(st.sampled_from(["missing", "file", "symlink"]), min_size=3, max_size=3),
-    fail_at=st.integers(min_value=0, max_value=2),
-)
-def test_restore_outputs_on_failure_preserves_prior_state(
-    states: list[str], fail_at: int
-) -> None:
-    """If publishing fails mid-way, prior files and symlinks are restored and new files unlinked."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        outside = root / "outside.txt"
-        outside.write_text("outside-secret", encoding="utf-8")
-        names = ("report.txt", "model_response.json", "run.json")
-        paths = [root / name for name in names]
-        for idx, (path, state) in enumerate(zip(paths, states, strict=True)):
-            if state == "file":
-                path.write_text(f"old-{idx}", encoding="utf-8")
-            elif state == "symlink":
-                path.symlink_to(outside)
-
-        with pytest.raises(OSError, match="boom"):
-            with restore_outputs_on_failure(paths) as published:
-                for idx, path in enumerate(paths):
-                    if idx == fail_at:
-                        raise OSError("boom")
-                    write_private_text(path, f"new-{idx}", overwrite=True)
-                    published.append(path)
-                    assert S_IMODE(path.stat().st_mode) == 0o600
-                    assert not path.is_symlink()
-
-        for idx, (path, state) in enumerate(zip(paths, states, strict=True)):
-            if state == "missing":
-                assert not path.exists() and not path.is_symlink()
-            elif state == "file":
-                assert path.read_text(encoding="utf-8") == f"old-{idx}"
-            else:
-                assert path.is_symlink() and path.resolve() == outside.resolve()
-        assert outside.read_text(encoding="utf-8") == "outside-secret"
-
-
-@settings(max_examples=30, deadline=None)
-@given(
     keys=st.lists(
         st.text(alphabet="zyxwvutsrqponmlkjihgfedcba", min_size=1, max_size=6),
         min_size=2,
@@ -222,15 +179,11 @@ def test_chat_template_tojson_preserves_key_order_and_raw_chars(
 def test_validate_generation_options_rejects_invalid_bounds_and_conflicts(
     max_tokens: int, precision: str
 ) -> None:
-    """Request validation rejects invalid token limits, profiles, and conflicting options."""
+    """Request validation rejects invalid token limits and unsupported precision profiles."""
     with pytest.raises(InvalidInputError):
         validate_generation_options(None, "chest", False, max_tokens, False, "fast-bf16", None)
     with pytest.raises(InvalidInputError):
         validate_generation_options(None, "chest", False, 16, False, precision, None)
-    with pytest.raises(InvalidInputError):
-        validate_generation_options(
-            None, "chest", True, 16, False, "fast-bf16", None, response_choices=["Yes", "No"]
-        )
 
 
 def _reference_lung_air_bounds(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from importlib.metadata import version
 from pathlib import Path
 
@@ -15,9 +16,10 @@ from monai.networks.layers import AffineTransform
 def main() -> None:
     """Use the pinned CPU reference on fixed crops and voxel-coordinate maps."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--ct", type=Path, default=Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
+    default_ct = Path(
+        os.environ.get("MEDMLX_TEST_CT", Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz")
     )
+    parser.add_argument("--ct", type=Path, default=default_ct)
     parser.add_argument("--output", type=Path, default=Path("work/real-reference"))
     args = parser.parse_args()
     expected_versions = {"torch": "2.13.0", "monai": "1.6.0", "numpy": "2.3.5"}

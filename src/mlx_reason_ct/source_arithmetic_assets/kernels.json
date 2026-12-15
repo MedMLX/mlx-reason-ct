@@ -14,7 +14,7 @@
     ]
   },
   "operand_check": {
-    "source": "\n// Flags inf, NaN or subnormal operands; their projections use nv_block throughout.\nuint index = thread_position_in_grid.x;\nif (index >= uint(Count)) return;\nuint bits = nv_bits(values[index]);\nuint field = bits & 0x7f800000u;\nif (field == 0x7f800000u || (field == 0 && (bits & 0x7fffffffu)))\n    atomic_store_explicit(&special[0], 1u, memory_order_relaxed);\n",
+    "source": "\n// Flags inf, NaN or subnormal operands; their projections use nv_block throughout.\nuint index = thread_position_in_grid.x;\nuint count = uint(values_shape[0]);\nif (index >= count) return;\nuint bits = nv_bits(values[index]);\nuint field = bits & 0x7f800000u;\nif (field == 0x7f800000u || (field == 0 && (bits & 0x7fffffffu)))\n    atomic_store_explicit(&special[0], 1u, memory_order_relaxed);\n",
     "header": "\nMETAL_FUNC uint nv_bits(bfloat16_t value) { return uint(as_type<ushort>(value)) << 16; }\nMETAL_FUNC uint nv_bits(float value) { return as_type<uint>(value); }\n",
     "inputs": [
       "values"
@@ -56,7 +56,7 @@
     ]
   },
   "rsqrt": {
-    "source": "\nuint i = thread_position_in_grid.x;\nif (i >= uint(Count)) return;\nfloat value = values[i];\nuint bits = as_type<uint>(value);\nint exponent = int((bits >> 23) & 255);\nif ((bits & 0x80000000u) || exponent == 0 || exponent == 255) {\n    output[i] = metal::precise::rsqrt(value);\n    return;\n}\nint unbiased = exponent - 127;\nint half_exponent = (unbiased - (unbiased & 1)) / 2;\nuint index = (bits & 0x7fffffu) | (uint(unbiased & 1) << 23);\nuint result = uint(int(unary_table[index]) - half_exponent * 8388608);\noutput[i] = as_type<float>(result);\n",
+    "source": "\nuint i = thread_position_in_grid.x;\nuint count = uint(values_shape[0]);\nif (i >= count) return;\nfloat value = values[i];\nuint bits = as_type<uint>(value);\nint exponent = int((bits >> 23) & 255);\nif ((bits & 0x80000000u) || exponent == 0 || exponent == 255) {\n    output[i] = metal::precise::rsqrt(value);\n    return;\n}\nint unbiased = exponent - 127;\nint half_exponent = (unbiased - (unbiased & 1)) / 2;\nuint index = (bits & 0x7fffffu) | (uint(unbiased & 1) << 23);\nuint result = uint(int(unary_table[index]) - half_exponent * 8388608);\noutput[i] = as_type<float>(result);\n",
     "header": "",
     "inputs": [
       "values",
@@ -67,7 +67,7 @@
     ]
   },
   "exp": {
-    "source": "\nuint i = thread_position_in_grid.x;\nif (i < uint(Count)) output[i] = nv_exp(values[i], positive, negative, direct);\n",
+    "source": "\nuint i = thread_position_in_grid.x;\nuint count = uint(values_shape[0]);\nif (i < count) output[i] = nv_exp(values[i], positive, negative, direct);\n",
     "header": "\nuint unit_index(uint key, device const uint* threshold) {\n    uint low = 0, high = 8388609;\n    while (low < high) {\n        uint middle = low + ((high - low) >> 1);\n        if (threshold[middle] <= key) low = middle + 1;\n        else high = middle;\n    }\n    return low - 1;\n}\n\nfloat nv_mufu_exp2(float value, device const uint* positive, device const uint* negative, device const uint* direct) {\n    uint bits = as_type<uint>(value), magnitude = bits & 0x7fffffff;\n    if (bits >> 31) {\n        if (magnitude <= 0x3f800000) {\n            return as_type<float>(0x3f800000 - unit_index(magnitude, negative));\n        }\n        if (magnitude <= 0x43000000) return as_type<float>(direct[magnitude - 0x3f800000]);\n        if (magnitude <= 0x7f800000) return 0.0f;\n    } else if (magnitude <= 0x3f800000) {\n        return as_type<float>(0x3f800000 + unit_index(magnitude, positive));\n    }\n    // Outside the independently verified raw-MUFU domain.\n    return metal::precise::exp2(value);\n}\n\nfloat nv_exp(float value, device const uint* positive, device const uint* negative, device const uint* direct) {\n    if (isnan(value) || value > 80.0f) return metal::precise::exp(value);\n    float fraction = clamp(fma(value, as_type<float>(uint(0x3bbb989d)), 0.5f), 0.0f, 1.0f);\n    uint fb = as_type<uint>(fraction), fe = (fb >> 23) & 255;\n    uint shift = 150 - fe;\n    // Original FFMA.RM at the magic integer computes floor(fraction*252).\n    uint integer = (fe == 0 || shift >= 32) ? 0 : (((fb & 0x7fffff) | 0x800000) * 252u) >> shift;\n    int exponent = int(integer) - 126;\n    float residual = fma(value, as_type<float>(uint(0x3fb8aa3b)), -float(exponent));\n    residual = fma(value, as_type<float>(uint(0x32a57060)), residual);\n    uint output_bits = as_type<uint>(nv_mufu_exp2(residual, positive, negative, direct));\n    if (output_bits == 0) return 0.0f;\n    int output_exponent = int((output_bits >> 23) & 255) + exponent;\n    if (output_exponent >= 255) return INFINITY;\n    if (output_exponent > 0) return as_type<float>(uint(int(output_bits) + exponent * 8388608));\n    uint significand = (output_bits & 0x7fffff) | 0x800000;\n    uint right = uint(1 - output_exponent);\n    if (right > 24) return 0.0f;\n    uint retained = significand >> right;\n    uint tail = significand & ((1u << right) - 1);\n    uint halfway = 1u << (right - 1);\n    if (tail > halfway || (tail == halfway && (retained & 1))) retained++;\n    return as_type<float>(retained);\n}\n",
     "inputs": [
       "values",
@@ -80,7 +80,7 @@
     ]
   },
   "log1p": {
-    "source": "uint i=thread_position_in_grid.x;if(i<uint(Count))output[i]=source_positive_log1p(values[i]);",
+    "source": "uint i=thread_position_in_grid.x;uint count=uint(values_shape[0]);if(i<count)output[i]=source_positive_log1p(values[i]);",
     "header": "\nfloat source_positive_log1p(float a) {\n    uint ab = as_type<uint>(a);\n    if (ab < 0x00800000) return a; // log1p positive subnormals rounds to input.\n    if (ab >= 0x7f800000) return metal::precise::log(1.0f + a);\n    // Positive round-toward-zero addition, independent of the polynomial.\n    volatile float rounded = a + 1.0f;\n    volatile float residual = a >= 1.0f ? (a - rounded) + 1.0f : (1.0f - rounded) + a;\n    uint rb = as_type<uint>(rounded);\n    if (residual < 0.0f) rb--;\n    int scale = int((rb - 1061158912u) & 0xff800000u);\n    float scaled_a = as_type<float>(uint(int(ab) - scale));\n    float power = as_type<float>(uint(1082130432 - scale));\n    volatile float t = scaled_a + fma(0.25f, power, -1.0f);\n    float n = float(scale) * 0x1p-23f;\n    float p = fma(as_type<float>(uint(0xbd39bf78)), t, as_type<float>(uint(0x3dd80012)));\n    p = fma(p, t, as_type<float>(uint(0xbe0778e0)));\n    p = fma(p, t, as_type<float>(uint(0x3e146475)));\n    p = fma(p, t, as_type<float>(uint(0xbe2a68dd)));\n    p = fma(p, t, as_type<float>(uint(0x3e4caf9e)));\n    p = fma(p, t, as_type<float>(uint(0xbe800042)));\n    p = fma(p, t, as_type<float>(uint(0x3eaaaae6)));\n    p = fma(p, t, -0.5f);\n    volatile float product = p * t;\n    p = fma(product, t, t);\n    return fma(n, as_type<float>(uint(0x3f317218)), p);\n}\n",
     "inputs": [
       "values"
@@ -100,7 +100,7 @@
     ]
   },
   "activation": {
-    "source": "\nuint i = thread_position_in_grid.x;\nif (i >= uint(Count)) return;\nfloat value = values[i];\nuint bits = as_type<uint>(value);\nuint exponent = (bits >> 23) & 255;\nif ((bits & 65535u) == 0 && exponent != 255) {\n    uint result = unary_table[bits >> 16];\n    if (Sigmoid) result <<= 16;\n    output[i] = as_type<float>(result);\n} else {\n    output[i] = Sigmoid ? 1.0f / (1.0f + metal::precise::exp(-value)) : value / (1.0f + metal::precise::exp(-value));\n}\n",
+    "source": "\nuint i = thread_position_in_grid.x;\nuint count = uint(values_shape[0]);\nif (i >= count) return;\nfloat value = values[i];\nuint bits = as_type<uint>(value);\nuint exponent = (bits >> 23) & 255;\nif ((bits & 65535u) == 0 && exponent != 255) {\n    uint result = unary_table[bits >> 16];\n    if (Sigmoid) result <<= 16;\n    output[i] = as_type<float>(result);\n} else {\n    output[i] = Sigmoid ? 1.0f / (1.0f + metal::precise::exp(-value)) : value / (1.0f + metal::precise::exp(-value));\n}\n",
     "header": "",
     "inputs": [
       "values",
@@ -202,7 +202,7 @@
     ]
   },
   "layernorm_affine": {
-    "source": "\nuint index = thread_position_in_grid.x;\nif (index >= uint(Count)) return;\nuint row = index / Width, column = index % Width;\nvolatile float centered = values[index] - means[row];\nvolatile float normalized = inverses[row] * centered;\nfloat value = fma(weights[column], normalized, bias[column]);\noutput[index] = value;\n",
+    "source": "\nuint index = thread_position_in_grid.x;\nuint count = 1;\nfor (int d = 0; d < values_ndim; ++d) count *= uint(values_shape[d]);\nif (index >= count) return;\nuint row = index / Width, column = index % Width;\nvolatile float centered = values[index] - means[row];\nvolatile float normalized = inverses[row] * centered;\nfloat value = fma(weights[column], normalized, bias[column]);\noutput[index] = value;\n",
     "header": "",
     "inputs": [
       "values",

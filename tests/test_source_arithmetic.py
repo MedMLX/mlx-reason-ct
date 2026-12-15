@@ -518,3 +518,35 @@ def test_release_visual_stage_preserves_decoder_and_rejects_reencoding(
     with pytest.raises(InvalidInputError, match="released"):
         model.vision(mx.zeros((1, 1, 1)))
     model.release_vision()
+
+
+def test_elementwise_and_operand_flags_handle_zero_dim_empty_and_distinct_shapes() -> None:
+    from mlx_reason_ct.source_arithmetic import exp, log1p, mx, operand_flags, rsqrt, sigmoid, silu
+
+    scalar = mx.array(0.5, dtype=mx.float32)
+    empty = mx.zeros((0, 3), dtype=mx.float32)
+    vec = mx.array([0.25, 1.0, 4.0], dtype=mx.float32)
+    mat = mx.array([[0.25, 0.5], [1.0, 2.0]], dtype=mx.float32)
+
+    for fn in (rsqrt, exp, log1p):
+        out_scalar = fn(scalar)
+        out_empty = fn(empty)
+        out_vec = fn(vec)
+        out_mat = fn(mat)
+        assert out_scalar.shape == ()
+        assert out_empty.shape == (0, 3)
+        assert out_vec.shape == (3,)
+        assert out_mat.shape == (2, 2)
+        assert np.all(np.isfinite(cast(FloatArray, np.array(out_scalar))))
+        assert np.all(np.isfinite(cast(FloatArray, np.array(out_mat))))
+
+    for fn in (silu, sigmoid):
+        bf_scalar = scalar.astype(mx.bfloat16)
+        assert fn(bf_scalar).shape == ()
+        assert fn(empty.astype(mx.bfloat16)).shape == (0, 3)
+        assert fn(vec.astype(mx.bfloat16)).dtype == mx.bfloat16
+        assert fn(mat).shape == (2, 2)
+
+    assert operand_flags(empty, empty).item() == 0
+    assert operand_flags(scalar, mat).item() == 0
+    assert operand_flags(scalar, mx.array(np.inf, dtype=mx.float32)).item() != 0

@@ -14,12 +14,12 @@ from mlx_reason_ct import api
 from mlx_reason_ct._host_types import Nibabel
 from mlx_reason_ct._native_types import Array
 from mlx_reason_ct.ct_crop import CTCrop
-from mlx_reason_ct.errors import InvalidInputError, ModelExecutionError
+from mlx_reason_ct.errors import InvalidInputError, InvalidPromptError, ModelExecutionError
 from mlx_reason_ct.generation_state import PromptPrefix
 from mlx_reason_ct.mlx_model import DecoderCache, NativeModel
 from mlx_reason_ct.mlx_weights import SHARDS
 from mlx_reason_ct.nifti import load_ct
-from mlx_reason_ct.processor_mlx import VolumePrompt, volume_positions
+from mlx_reason_ct.processor_mlx import Processor, VolumePrompt, volume_positions
 from mlx_reason_ct.runtime import import_mlx
 
 mx = import_mlx()
@@ -28,7 +28,11 @@ nib = cast(Nibabel, import_module("nibabel"))
 
 def write_ct(path: Path, *, changed: bool = False) -> None:
     """Write one of two real CT crops with equal shape for source-change checks."""
-    source = Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"
+    source = Path(
+        os.environ.get("MEDMLX_TEST_CT", Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz")
+    )
+    if not source.is_file():
+        pytest.skip("sourced test CT volume is not available")
     volume = np.asarray(nib.load(str(source)).dataobj, dtype=np.float32)
     start = 105 if changed else 100
     values = volume[start : start + 2, 210:212, 55:57]
@@ -183,15 +187,19 @@ def test_session_restores_report_set_when_run_record_write_fails(
         for path in paths:
             path.write_bytes(b"old output")
 
-    def fail_run(path: Path, content: str, *, overwrite: bool) -> None:
-        if path.name == "run.json":
-            raise OSError("injected run record failure")
-        raise AssertionError(f"unexpected output write: {path}")
+    real_write = api.write_private_file
 
-    monkeypatch.setattr(api, "write_private_text", fail_run)
-    with api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session:
-        with pytest.raises(OSError, match="injected run record failure"):
-            session.run(output_dir=output_dir, max_new_tokens=2, overwrite=True)
+    def fail_run(path: Path, content: str) -> None:
+        if path.name.endswith("-run.json"):
+            raise OSError("injected run record failure")
+        real_write(path, content)
+
+    monkeypatch.setattr(api, "write_private_file", fail_run)
+    with (
+        api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session,
+        pytest.raises(OSError, match="injected run record failure"),
+    ):
+        session.run(output_dir=output_dir, max_new_tokens=2, overwrite=True)
 
     for path in paths:
         if preexisting:
@@ -217,9 +225,11 @@ def test_session_keeps_failed_run_records_for_incomplete_generation(
     monkeypatch.setattr(api, "_load_assets", load_assets)
     monkeypatch.setattr(api, "_load_model", load_model)
     output_dir = tmp_path / "report"
-    with api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session:
-        with pytest.raises(ModelExecutionError, match="incomplete response"):
-            session.run(output_dir=output_dir, max_new_tokens=1)
+    with (
+        api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session,
+        pytest.raises(ModelExecutionError, match="incomplete response"),
+    ):
+        session.run(output_dir=output_dir, max_new_tokens=1)
 
     assert (output_dir / "report.txt").read_text(encoding="utf-8") == "finding\n"
     assert (output_dir / "model_response.json").is_file()
@@ -249,9 +259,11 @@ def test_session_does_not_publish_a_report_if_source_changes_during_generation(
     monkeypatch.setattr(api, "_load_assets", load_assets)
     monkeypatch.setattr(api, "_load_model", load_model)
     output_dir = tmp_path / "report"
-    with api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session:
-        with pytest.raises(InvalidInputError, match="CT file changed"):
-            session.run(output_dir=output_dir, max_new_tokens=2)
+    with (
+        api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session,
+        pytest.raises(InvalidInputError, match="CT file changed"),
+    ):
+        session.run(output_dir=output_dir, max_new_tokens=2)
     assert not (output_dir / "run.json").exists()
 
 
@@ -493,12 +505,185 @@ def test_generation_bounds_and_restores_caller_cache_limit(
         )
         assert mx.set_cache_limit(caller_limit) == caller_limit
         fail_flag["value"] = True
-        with api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as sess:
-            with pytest.raises(ModelExecutionError, match="injected vision failure"):
-                sess.run(output_dir=tmp_path / "out_fail", max_new_tokens=2)
+        with (
+            api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as sess,
+            pytest.raises(ModelExecutionError, match="injected vision failure"),
+        ):
+            sess.run(output_dir=tmp_path / "out_fail", max_new_tokens=2)
         assert mx.set_cache_limit(caller_limit) == caller_limit
         assert len(observed_limits) == 2
         expected_cap = min(caller_limit, 2 << 30)
         assert all(limit == expected_cap for limit in observed_limits)
     finally:
         mx.set_cache_limit(previous)
+
+
+def test_text_stream_recovers_when_prefix_changes_and_streams_processor_tokens(
+    tmp_path: Path,
+) -> None:
+    emitted: list[str] = []
+    outputs = iter(["ab", "ac", "ac\ufffd", "acd"])
+    callback = api.text_stream(lambda _tokens: next(outputs), emitted.append)
+    for token in (1, 2, 3, 4):
+        callback(token)
+    assert emitted == ["ab", "c", "d"]
+
+    model_dir = tmp_path / "model"
+    (model_dir / "image_processor_3d").mkdir(parents=True)
+    (model_dir / "image_processor_3d/preprocessor_config.json").write_text(
+        json.dumps(
+            {"final_grid_size": [24, 24, 24], "spatial_size": [192, 192, 192], "pixdim": [2, 2, 2]}
+        )
+    )
+    (model_dir / "chat_template.jinja").write_text("<|image_pad|>")
+    (model_dir / "tokenizer.json").write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "added_tokens": [
+                    {
+                        "id": 2,
+                        "content": "<|image_pad|>",
+                        "single_word": False,
+                        "lstrip": False,
+                        "rstrip": False,
+                        "normalized": False,
+                        "special": True,
+                    }
+                ],
+                "decoder": {
+                    "type": "ByteLevel",
+                    "add_prefix_space": True,
+                    "trim_offsets": True,
+                    "use_regex": True,
+                },
+                "model": {
+                    "type": "BPE",
+                    "vocab": {"a": 0, "b": 1, "<|image_pad|>": 2},
+                    "merges": [],
+                },
+            }
+        )
+    )
+    processor = Processor(model_dir)
+    pieces: list[str] = []
+    stream_cb = api.text_stream(processor.decode, pieces.append)
+    stream_cb(0)
+    stream_cb(1)
+    assert "".join(pieces) == "ab"
+
+
+def test_generate_stops_feeding_after_eos_and_synchronizes_on_callback_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class TrackingModel(SmallModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decode_shapes: list[tuple[int, ...]] = []
+
+        def decode(
+            self,
+            embeddings: Array,
+            positions: Array,
+            cache: DecoderCache | None = None,
+            *,
+            exact_prefix: bool = False,
+        ) -> tuple[Array, DecoderCache]:
+            self.decode_shapes.append(tuple(embeddings.shape))
+            return super().decode(embeddings, positions, cache, exact_prefix=exact_prefix)
+
+    inputs = VolumePrompt(
+        "q",
+        np.array([[0, 0]]),
+        np.zeros((3, 1, 2), dtype=np.int64),
+        np.ones((1, 2), dtype=np.int64),
+        np.array([[1, 0]]),
+        0,
+        0,
+    )
+    model = TrackingModel()
+    tokens, _ = api.generate(model, inputs, mx.zeros((1, 1, 1)), max_new_tokens=5)
+    assert tokens == [0, 1]
+    assert model.decode_shapes == [(1, 2, 1), (1, 1, 1)]
+
+    sync_calls = 0
+    real_sync = mx.synchronize
+
+    def tracked_sync() -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+        real_sync()
+
+    monkeypatch.setattr(mx, "synchronize", tracked_sync)
+
+    def raise_on_token(_token: int) -> None:
+        raise RuntimeError("stream closed")
+
+    with pytest.raises(RuntimeError, match="stream closed"):
+        api.generate(
+            SmallModel(),
+            inputs,
+            mx.zeros((1, 1, 1)),
+            max_new_tokens=5,
+            on_token=raise_on_token,
+        )
+    assert sync_calls >= 1
+
+
+def test_validate_generation_options_rejects_image_pad_injection() -> None:
+    with pytest.raises(InvalidPromptError, match="CT image marker"):
+        api.validate_generation_options(
+            "prefix <|image_pad|> suffix", None, False, 16, False, "fast-bf16", None
+        )
+    with pytest.raises(InvalidPromptError, match="CT image marker"):
+        api.validate_generation_options(
+            "ok",
+            None,
+            False,
+            16,
+            False,
+            "fast-bf16",
+            [("prior", "answer <|image_pad|>")],
+        )
+    sample_tools: list[dict[str, object]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    with pytest.raises(InvalidPromptError, match="CT image marker"):
+        api.validate_generation_options(
+            "ok",
+            None,
+            False,
+            16,
+            False,
+            "fast-bf16",
+            None,
+            tools=cast(Sequence[dict[str, str]], sample_tools),
+            tool_history=[
+                {"role": "assistant", "content": "<|image_pad|>"},
+                {"role": "tool", "content": "{}"},
+            ],
+        )
+    with pytest.raises(InvalidPromptError, match="CT image marker"):
+        api.validate_generation_options(
+            "ok",
+            None,
+            False,
+            16,
+            False,
+            "fast-bf16",
+            None,
+            tools=cast(Sequence[dict[str, str]], sample_tools),
+            tool_history=[
+                {
+                    "role": "assistant",
+                    "content": "<tool_call>\n<function=ping>\n</function>\n</tool_call>",
+                },
+                {"role": "tool", "content": "<|image_pad|>"},
+            ],
+        )

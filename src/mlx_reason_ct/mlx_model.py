@@ -63,7 +63,7 @@ def _gemv_step(x: Array, weight: Array) -> Array:
 
 def _rotary_fp32(x: Array, positions: Array, inv_freq: Array) -> Array:
     phase = positions.astype(mx.float32)[..., None] * inv_freq
-    channels = [0 if j % 3 == 0 or j >= 30 and j % 3 == 2 else j % 3 for j in range(32)]
+    channels = [0 if j % 3 == 0 or (j >= 30 and j % 3 == 2) else j % 3 for j in range(32)]
     freqs = mx.stack([phase[axis, ..., j] for j, axis in enumerate(channels)], axis=-1)
     freqs = mx.concatenate([freqs, freqs], axis=-1)
     cos, sin = mx.cos(freqs).astype(x.dtype)[:, None], mx.sin(freqs).astype(x.dtype)[:, None]
@@ -575,11 +575,11 @@ class NativeModel:
             x = x + scale * h
             h = self.norm(x, p + ".norm2")
             # Feed-forward rows are evaluated in 512-row chunks to bound workspace memory.
-            def vision_ffn(part: Array) -> Array:
-                part = self.silu(self.linear(part, p + ".mlp.fc1_g")) * self.linear(
-                    part, p + ".mlp.fc1_x"
+            def vision_ffn(part: Array, prefix: str = p) -> Array:
+                part = self.silu(self.linear(part, prefix + ".mlp.fc1_g")) * self.linear(
+                    part, prefix + ".mlp.fc1_x"
                 )
-                return self.linear(self.norm(part, p + ".mlp.norm"), p + ".mlp.fc2")
+                return self.linear(self.norm(part, prefix + ".mlp.norm"), prefix + ".mlp.fc2")
 
             x = self._ffn_residual(x, h, 512, vision_ffn, scale=self.weights[p + ".gamma_2"])
             mx.eval(x)
@@ -1055,18 +1055,20 @@ class NativeModel:
             rows = 256 if self.precision == "source_bfloat16" else 2048
             source_length = h.shape[1]
 
-            def language_ffn(part: Array) -> Array:
+            def language_ffn(
+                part: Array, prefix: str = p, seq_len: int = source_length
+            ) -> Array:
                 return self.linear(
                     self.silu(
                         self.linear(
                             part,
-                            p + ".mlp.gate_proj",
-                            source_length=source_length,
+                            prefix + ".mlp.gate_proj",
+                            source_length=seq_len,
                         )
                     )
-                    * self.linear(part, p + ".mlp.up_proj", source_length=source_length),
-                    p + ".mlp.down_proj",
-                    source_length=source_length,
+                    * self.linear(part, prefix + ".mlp.up_proj", source_length=seq_len),
+                    prefix + ".mlp.down_proj",
+                    source_length=seq_len,
                 )
 
             x = self._ffn_residual(

@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import TypedDict, cast
+from typing import NoReturn, TypedDict, cast
 
 from mlx_reason_ct._payloads import JsonValue
 
@@ -57,13 +57,25 @@ def _properties(function: Mapping[str, JsonValue]) -> dict[str, dict[str, JsonVa
     return {name: value for name, value in properties.items() if isinstance(value, dict)}
 
 
+def _reject_nonfinite(token: str) -> NoReturn:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def _enum_matches(value: JsonValue, choices: list[JsonValue]) -> bool:
+    """Compare JSON enum values without conflating Python bools with numbers."""
+    return any(
+        (type(value) is bool) == (type(choice) is bool) and choice == value
+        for choice in choices
+    )
+
+
 def _argument(tool: str, name: str, text: str, schema: Mapping[str, JsonValue]) -> JsonValue:
     """Read one raw parameter value as the JSON type its schema declares."""
     declared = schema.get("type")
     value: JsonValue = text
     if isinstance(declared, str) and declared in _JSON_TYPES:
         try:
-            value = cast(JsonValue, json.loads(text))
+            value = cast(JsonValue, json.loads(text, parse_constant=_reject_nonfinite))
         except ValueError as error:
             raise ToolCallError(f"{tool}: parameter {name} must be a JSON {declared}") from error
         expected = _JSON_TYPES[declared]
@@ -71,10 +83,21 @@ def _argument(tool: str, name: str, text: str, schema: Mapping[str, JsonValue]) 
         if not isinstance(value, expected) or (isinstance(value, bool) and bool not in expected):
             raise ToolCallError(f"{tool}: parameter {name} must be a JSON {declared}")
     choices = schema.get("enum")
-    if isinstance(choices, list) and value not in choices:
-        raise ToolCallError(
-            f"{tool}: parameter {name} must be one of {json.dumps(choices, ensure_ascii=False)}"
-        )
+    if isinstance(choices, list):
+        if not isinstance(declared, str) and not any(
+            isinstance(choice, str) and choice == text for choice in choices
+        ):
+            try:
+                parsed = cast(JsonValue, json.loads(text, parse_constant=_reject_nonfinite))
+            except ValueError:
+                parsed = text
+            if not isinstance(parsed, str):
+                value = parsed
+        if not _enum_matches(value, choices):
+            raise ToolCallError(
+                f"{tool}: parameter {name} must be one of "
+                f"{json.dumps(choices, ensure_ascii=False, allow_nan=False)}"
+            )
     return value
 
 
@@ -147,7 +170,9 @@ def parse_tool_calls(
     return content.strip(), calls
 
 
-def tool_call_choices(tools: Sequence[Mapping[str, JsonValue]]) -> list[str]:
+def tool_call_choices(
+    tools: Sequence[Mapping[str, JsonValue]], *, max_choices: int | None = 64
+) -> list[str]:
     """Render every call the declarations allow whose arguments are enumerable.
 
     One call per tool and combination of its required parameters' values, in
@@ -156,7 +181,8 @@ def tool_call_choices(tools: Sequence[Mapping[str, JsonValue]]) -> list[str]:
     ``tool_choice="required"``.
 
     Raises:
-        ToolCallError: A required parameter has no finite set of values.
+        ToolCallError: A required parameter has no finite set of values, or the
+            enumerated combinations exceed ``max_choices``.
     """
     choices: list[str] = []
     for tool in tools:
@@ -175,7 +201,16 @@ def tool_call_choices(tools: Sequence[Mapping[str, JsonValue]]) -> list[str]:
                 values = [True, False] if schema.get("type") == "boolean" else []
             if not isinstance(key, str) or not values:
                 raise ToolCallError(f"{name}: required parameter {key} needs an enum to be chosen")
+            if (
+                max_choices is not None
+                and len(choices) + len(combinations) * len(values) > max_choices
+            ):
+                raise ToolCallError(
+                    f"{name}: required parameter combinations exceed the {max_choices}-choice limit"
+                )
             combinations = [{**chosen, key: value} for chosen in combinations for value in values]
+        if max_choices is not None and len(choices) + len(combinations) > max_choices:
+            raise ToolCallError(f"tool_choice exceeds the {max_choices}-choice limit")
         choices += [render_tool_call(name, arguments) for arguments in combinations]
     return choices
 
@@ -188,7 +223,11 @@ def render_tool_call(name: str, arguments: Mapping[str, JsonValue] | None = None
     """
     lines = ["<tool_call>", f"<function={name}>"]
     for key, value in (arguments or {}).items():
-        rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        rendered = (
+            value
+            if isinstance(value, str)
+            else json.dumps(value, ensure_ascii=False, allow_nan=False)
+        )
         lines += [f"<parameter={key}>", rendered, "</parameter>"]
     lines += ["</function>", "</tool_call>"]
     return "\n".join(lines)

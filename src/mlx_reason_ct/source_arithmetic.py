@@ -2,7 +2,7 @@
 
 Learned operations stay on Metal. Compact unary assets contain only losslessly
 encoded, model-independent source instruction outputs and fixed rotary constants.
-See docs/development.md for source pins and independent controls.
+See docs/technical.md for source pins and independent controls.
 """
 
 from __future__ import annotations
@@ -96,14 +96,17 @@ def kernel(name: str) -> MetalKernel:
 
 
 def _elementwise(name: str, values: Array, extra: list[Array] | None = None) -> Array:
-    return kernel(name)(
-        inputs=[values, *(extra or [])],
-        template=[("Count", values.size)],
-        grid=(values.size, 1, 1),
+    if not values.size:
+        return mx.zeros(values.shape, dtype=mx.float32)
+    flat = mx.reshape(values, (-1,))
+    result = kernel(name)(
+        inputs=[flat, *(extra or [])],
+        grid=(flat.size, 1, 1),
         threadgroup=(128, 1, 1),
-        output_shapes=[values.shape],
+        output_shapes=[flat.shape],
         output_dtypes=[mx.float32],
     )[0]
+    return mx.reshape(result, values.shape)
 
 
 def rsqrt(values: Array) -> Array:
@@ -136,16 +139,19 @@ def sigmoid(values: Array) -> Array:
 
 
 def _activation(values: Array, sigmoid_mode: bool) -> Array:
+    if not values.size:
+        return mx.zeros(values.shape, dtype=values.dtype)
     table = _table("sigmoid_bf16" if sigmoid_mode else "silu_fp32")
+    flat = mx.reshape(values.astype(mx.float32), (-1,))
     result = kernel("activation")(
-        inputs=[values.astype(mx.float32), table],
-        template=[("Count", values.size), ("Sigmoid", sigmoid_mode)],
-        grid=(values.size, 1, 1),
+        inputs=[flat, table],
+        template=[("Sigmoid", sigmoid_mode)],
+        grid=(flat.size, 1, 1),
         threadgroup=(128, 1, 1),
-        output_shapes=[values.shape],
+        output_shapes=[flat.shape],
         output_dtypes=[mx.float32],
     )[0]
-    return result.astype(values.dtype)
+    return mx.reshape(result, values.shape).astype(values.dtype)
 
 
 def mean_square(square: Array) -> Array:
@@ -215,9 +221,10 @@ def operand_flags(*operands: Array) -> Array:
     alignment path.
     """
     flags = [
-        kernel("operand_check")(
-            inputs=[values],
-            template=[("Count", values.size)],
+        mx.zeros((1,), dtype=mx.uint32)
+        if not values.size
+        else kernel("operand_check")(
+            inputs=[mx.reshape(values, (-1,))],
             grid=(values.size, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(1,)],
@@ -380,7 +387,7 @@ def layernorm(values: Array, weight: Array, bias: Array, eps: float) -> Array:
     inverses = rsqrt(variances + eps)
     return kernel("layernorm_affine")(
         inputs=[fp, means, inverses, weight.astype(mx.float32), bias.astype(mx.float32)],
-        template=[("Width", width), ("Count", fp.size)],
+        template=[("Width", width)],
         grid=(fp.size, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[fp.shape],

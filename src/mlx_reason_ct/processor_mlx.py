@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -14,7 +14,7 @@ import numpy as np
 from jinja2 import Template
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-from mlx_reason_ct._host_types import TokenizerContract, Tokenizers
+from mlx_reason_ct._host_types import DecodeStreamContract, TokenizerContract, Tokenizers
 from mlx_reason_ct._payloads import JsonValue
 from mlx_reason_ct.ct_crop import CTCrop, load_anatomy_ct
 from mlx_reason_ct.errors import InvalidInputError, InvalidPromptError
@@ -312,3 +312,16 @@ class Processor:
     def decode(self, tokens: list[int]) -> str:
         """Decode generated token ids to text, dropping special tokens."""
         return self.tokenizer.decode(tokens, skip_special_tokens=True)
+
+    def stream(self, on_text: Callable[[str], None]) -> Callable[[int], None]:
+        """Return an incremental token callback backed by ``DecodeStream``."""
+        decoders = import_module("tokenizers.decoders")
+        stream_cls = cast(Callable[..., DecodeStreamContract], decoders.DecodeStream)
+        stream = stream_cls(skip_special_tokens=True)
+
+        def on_token(token: int) -> None:
+            piece = stream.step(self.tokenizer, token)
+            if piece:
+                on_text(piece)
+
+        return on_token

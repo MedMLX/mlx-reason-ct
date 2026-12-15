@@ -11,11 +11,13 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from medmlx_core.files import publish
+
 from mlx_reason_ct._payloads import JsonValue
 from mlx_reason_ct.api import PRECISION_PROFILES, CTSession, write_report
 from mlx_reason_ct.errors import InvalidInputError
 from mlx_reason_ct.mlx_weights import MANIFEST, RUNTIME_FILES, SHARDS, read_manifest
-from mlx_reason_ct.response import THINK_END, write_private_text
+from mlx_reason_ct.response import THINK_END, write_private_file
 
 if TYPE_CHECKING:
     from huggingface_hub import DryRunFileInfo
@@ -109,7 +111,8 @@ def main() -> int:
                     "revision": manifest["revision"],
                     "dtype": manifest["dtype"],
                     "shards": len(manifest["shards"]),
-                }
+                },
+                allow_nan=False,
             )
         )
     elif args.command == "chat":
@@ -136,7 +139,7 @@ def main() -> int:
             tool_choice=args.tool_choice,
             overwrite=args.overwrite,
         )
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2, allow_nan=False))
     return 0
 
 
@@ -265,4 +268,4 @@ def _download(repo: str, revision: str, model_dir: Path) -> None:
         item = inventory.get(name)
         if item is None or item.commit_hash != revision or item.will_download:
             raise InvalidInputError(f"Hub has not confirmed {name} at the requested revision")
-    write_private_text(record, revision + "\n", overwrite=True)
+    publish({record: lambda staged: write_private_file(staged, revision + "\n")})
