@@ -60,7 +60,7 @@ runtime files and the `mlx/` shard layout as `weights_path`.
 
 ```bash
 mlx-reason-ct download --repo MedMLX/MLX-Reason-CT \
-  --revision 5e5b5202fd04ac9f63ede203ebc9327aa676ae94 \
+  --revision e76cd726e3b355e6d0fc6981810d35d89327d26e \
   --model-dir models
 mlx-reason-ct verify --model-dir models
 mlx-reason-ct report --input ct.nii.gz --model-dir models --output-dir outputs \
