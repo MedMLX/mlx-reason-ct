@@ -43,6 +43,8 @@ MODEL: ModelDeclaration = {
 
 type Region = Literal["chest", "abdomen"] | None
 type Precision = Literal["fast-bf16", "source-bf16"]
+type Quantize = Literal["none", "8bit", "4bit"]
+type KVCacheDtype = Literal["float32", "bfloat16"]
 type PrefillReuse = Literal["exact", "fast"]
 
 
@@ -56,6 +58,8 @@ def run(
     enable_thinking: bool = False,
     max_new_tokens: int = 1024,
     precision: Precision = "fast-bf16",
+    quantize: Quantize = "none",
+    kv_cache_dtype: KVCacheDtype | None = None,
     history: Sequence[tuple[str, str]] | None = None,
     tools: Sequence[Mapping[str, JsonValue]] | None = None,
     tool_history: Sequence[Mapping[str, str]] | None = None,
@@ -109,6 +113,12 @@ def run(
             processor's centered crop without the regional heuristic.
         precision: ``fast-bf16`` (default) with native BF16 matmuls and FP32
             elsewhere, or ``source-bf16`` with source BF16 boundaries.
+        quantize: Opt-in native MLX affine quantization for the Qwen3.5 language
+            decoder projections: ``"none"`` (default), ``"8bit"``, or ``"4bit"``
+            (requires ``precision="fast-bf16"``; vision encoder and norms stay unquantized).
+        kv_cache_dtype: Full-attention KV cache storage dtype under ``fast-bf16``:
+            ``"float32"`` or ``"bfloat16"``. Defaults to ``"bfloat16"`` when
+            ``quantize`` is enabled and ``"float32"`` otherwise.
         history: Already-answered user/assistant turns for this CT, oldest first.
         tools: Function schemas rendered by the checkpoint's chat template; tool
             requests are returned as text and are not executed by this provider.
@@ -156,7 +166,7 @@ def run(
     validate_generation_options(
         prompt, anatomy_region, enable_thinking, max_new_tokens, overwrite, precision, history,
         tools=tools, tool_history=tool_history, response_choices=response_choices,
-        tool_choice=tool_choice,
+        tool_choice=tool_choice, quantize=quantize, kv_cache_dtype=kv_cache_dtype,
     )
     files = ReportFiles(Path(output_dir).expanduser().resolve())
     files.require_writable(overwrite=overwrite)
@@ -173,6 +183,8 @@ def run(
             enable_thinking=enable_thinking,
             max_new_tokens=max_new_tokens,
             precision=precision,
+            quantize=quantize,
+            kv_cache_dtype=kv_cache_dtype,
             overwrite=overwrite,
             history=history,
             tools=tools,
@@ -197,6 +209,8 @@ def load_model(
     *,
     weights_path: PathLike | None = None,
     precision: Precision = "fast-bf16",
+    quantize: Quantize = "none",
+    kv_cache_dtype: KVCacheDtype | None = None,
     cache_chunk_size: int = 256,
     prefill_reuse: PrefillReuse = "exact",
 ) -> CTSession:
@@ -223,6 +237,10 @@ def load_model(
     from mlx_reason_ct.api import CTSession
 
     return CTSession(
-        weights_path=weights_path, precision=precision, cache_chunk_size=cache_chunk_size,
+        weights_path=weights_path,
+        precision=precision,
+        quantize=quantize,
+        kv_cache_dtype=kv_cache_dtype,
+        cache_chunk_size=cache_chunk_size,
         prefill_reuse=prefill_reuse,
     )

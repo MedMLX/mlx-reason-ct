@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 if TYPE_CHECKING:
     from mlx_reason_ct import gated_delta, source_arithmetic
@@ -35,11 +35,87 @@ from mlx_reason_ct.mlx_weights import SHARDS, VISION_SHARD
 from mlx_reason_ct.runtime import import_mlx
 
 mx: MlxRuntime = import_mlx()
-nn: NeuralRuntime = cast(NeuralRuntime, import_module("mlx.nn"))
+_nn_module = import_module("mlx.nn")
+nn: NeuralRuntime = cast(NeuralRuntime, _nn_module)
 # Admit Metal before loading the adapted recurrence kernels.
 if not TYPE_CHECKING:
     gated_delta = import_module("mlx_reason_ct.gated_delta")
     source_arithmetic = import_module("mlx_reason_ct.source_arithmetic")
+
+type QuantizeMode = Literal["none", "8bit", "4bit"]
+type KVCacheDtype = Literal["float32", "bfloat16"]
+
+QUANTIZE_BITS: dict[str, int | None] = {"none": None, "8bit": 8, "4bit": 4}
+QUANTIZE_GROUP_SIZE = 64
+KV_CACHE_DTYPES: tuple[KVCacheDtype, ...] = ("float32", "bfloat16")
+# Keep tiny gated-delta exponential-decay gate projections (<8 MB across all 24 layers)
+# unquantized so recurrent decay rates stay numerically faithful.
+_SENSITIVE_DECODER_WEIGHT_SUFFIXES = (".in_proj_a.weight", ".in_proj_b.weight")
+
+
+class _LinearModule(Protocol):
+    weight: Array
+
+
+class _QuantizedLinear(Protocol):
+    weight: Array
+    scales: Array
+    biases: Array | None
+    bits: int
+    group_size: int
+
+    def __call__(self, x: Array) -> Array: ...
+
+
+class _LinearFactory(Protocol):
+    def __call__(self, input_dims: int, output_dims: int, bias: bool = True) -> _LinearModule: ...
+
+
+class _QuantizedLinearFactory(Protocol):
+    def from_linear(
+        self,
+        linear_layer: _LinearModule,
+        group_size: int | None = None,
+        bits: int | None = None,
+        mode: str = "affine",
+    ) -> _QuantizedLinear: ...
+
+
+_LinearCls = cast(_LinearFactory, _nn_module.Linear)
+_QuantizedLinearCls = cast(_QuantizedLinearFactory, _nn_module.QuantizedLinear)
+
+
+def _is_quantizable_decoder_weight(name: str, value: Array, group_size: int) -> bool:
+    """Whether ``name`` is a Qwen3.5 decoder linear weight eligible for affine quantization."""
+    return (
+        name.startswith("model.language_model.layers.")
+        and name.endswith(".weight")
+        and not name.endswith(_SENSITIVE_DECODER_WEIGHT_SUFFIXES)
+        and value.ndim == 2
+        and value.shape[1] % group_size == 0
+    )
+
+
+def _quantize_linear_weight(weight: Array, *, bits: int, group_size: int) -> _QuantizedLinear:
+    """Pack a 2D BF16 weight into an evaluated native ``mlx.nn.QuantizedLinear`` layer."""
+    # Construct a 1x1 shell so from_linear does not allocate an unused full random weight matrix.
+    shell = _LinearCls(1, 1, bias=False)
+    shell.weight = weight
+    layer = _QuantizedLinearCls.from_linear(shell, group_size=group_size, bits=bits)
+    arrays = (layer.weight, layer.scales) if layer.biases is None else (
+        layer.weight,
+        layer.scales,
+        layer.biases,
+    )
+    mx.eval(*arrays)
+    return layer
+
+
+def _quantized_layer_nbytes(layer: _QuantizedLinear) -> int:
+    total = int(layer.weight.nbytes) + int(layer.scales.nbytes)
+    if layer.biases is not None:
+        total += int(layer.biases.nbytes)
+    return total
 
 
 def _rms_fp32(x: Array, weight: Array) -> Array:
@@ -157,6 +233,24 @@ def _compiled_full_kv_sdpa(
 
 
 @mx.compile
+def _compiled_full_kv_sdpa_bf16(
+    q: Array,
+    k: Array,
+    v: Array,
+    k_buf: Array,
+    v_buf: Array,
+    offset_arr: Array,
+) -> tuple[Array, Array, Array]:
+    k_buf = mx.slice_update(k_buf, k.astype(mx.bfloat16), offset_arr, axes=[2])
+    v_buf = mx.slice_update(v_buf, v.astype(mx.bfloat16), offset_arr, axes=[2])
+    mask = mx.arange(k_buf.shape[2])[None, :] <= offset_arr
+    attn = mx.fast.scaled_dot_product_attention(
+        q.astype(mx.bfloat16), k_buf, v_buf, scale=256**-0.5, mask=mask
+    ).astype(mx.float32)
+    return attn, k_buf, v_buf
+
+
+@mx.compile
 def _compiled_full_post(
     x: Array,
     attn: Array,
@@ -239,31 +333,72 @@ class NativeModel:
     holds the source values exactly.
     """
 
-    def __init__(
-        self, model_dir: Path, *, precision: str = "bfloat16_matmul",
-        ffn_output_policy: Literal["bounded", "concatenate"] = "bounded",
-    ) -> None:
-        """Load the generation config and FP32 shards, then store the weights as BF16.
+    quantize: QuantizeMode = "none"
+    quantize_bits: int | None = None
+    quantize_group_size: int = QUANTIZE_GROUP_SIZE
+    kv_cache_dtype: Dtype = mx.float32
+    delta = gated_delta
 
-        Rejects unknown native profile names and cache tensors that are not FP32.
-        ``bounded`` fills one FFN residual destination; ``concatenate`` retains
-        all chunk outputs until concatenation for throughput comparisons.
+    def __init__(
+        self,
+        model_dir: Path,
+        *,
+        precision: str = "bfloat16_matmul",
+        ffn_output_policy: Literal["bounded", "concatenate"] = "bounded",
+        quantize: QuantizeMode = "none",
+        kv_cache_dtype: KVCacheDtype | None = None,
+    ) -> None:
+        """Load the generation config and FP32 shards, then store weights as BF16 or quantized.
+
+        Rejects unknown native profile names, unsupported quantization combinations,
+        and cache tensors that are not FP32. ``quantize`` opts into native MLX affine
+        8-bit or 4-bit quantization (group size 64) for Qwen3.5 language decoder linear
+        projections while keeping the vision encoder, embeddings, norms, convolutions,
+        and recurrent decay gates in BF16/FP32. ``kv_cache_dtype`` selects FP32 or BF16
+        KV storage under ``bfloat16_matmul`` (defaulting to BF16 when quantized, FP32
+        otherwise). ``bounded`` fills one FFN residual destination; ``concatenate``
+        retains all chunk outputs until concatenation for throughput comparisons.
         """
         if precision not in {"bfloat16_matmul", "source_bfloat16"}:
             raise InvalidInputError("Unsupported NV-Reason-CT precision profile")
         if ffn_output_policy not in {"bounded", "concatenate"}:
             raise InvalidInputError("ffn_output_policy must be bounded or concatenate")
+        if quantize not in QUANTIZE_BITS:
+            raise InvalidInputError("quantize must be none, 8bit, or 4bit")
+        if quantize != "none" and precision != "bfloat16_matmul":
+            raise InvalidInputError("LLM weight quantization requires precision='fast-bf16'")
+        if kv_cache_dtype is not None and kv_cache_dtype not in KV_CACHE_DTYPES:
+            raise InvalidInputError("kv_cache_dtype must be float32, bfloat16, or None")
+        if precision == "source_bfloat16" and kv_cache_dtype == "float32":
+            raise InvalidInputError(
+                "precision='source-bf16' uses native BF16 KV caches; omit kv_cache_dtype "
+                "or choose bfloat16"
+            )
         self.ffn_output_policy = ffn_output_policy
         self.dtype: Dtype = mx.bfloat16
         self.precision: str = precision
+        self.quantize: QuantizeMode = quantize
+        self.quantize_bits: int | None = QUANTIZE_BITS[quantize]
+        self.quantize_group_size: int = QUANTIZE_GROUP_SIZE
+        if precision == "source_bfloat16":
+            self.kv_cache_dtype: Dtype = mx.bfloat16
+        elif kv_cache_dtype is not None:
+            self.kv_cache_dtype = mx.bfloat16 if kv_cache_dtype == "bfloat16" else mx.float32
+        else:
+            self.kv_cache_dtype = mx.bfloat16 if self.quantize_bits is not None else mx.float32
         self._vision_available = True
-        # bfloat16_matmul keeps activations, norms, recurrence and caches in FP32
-        # and feeds learned projections to native BF16 matmuls.
+        # bfloat16_matmul keeps activations, norms, recurrence and (by default) caches
+        # in FP32 and feeds learned projections to native BF16 or quantized matmuls.
         self.accumulate_float32: bool = precision == "bfloat16_matmul"
         self._model_dir = model_dir
         self.weights: dict[str, Array] = {}
+        self.quantized_layers: dict[str, _QuantizedLinear] = {}
         for shard in SHARDS:
             self.weights.update(self._read_shard(shard))
+            if self.quantize_bits is not None:
+                self.quantize_decoder_weights(
+                    bits=self.quantize_bits, group_size=self.quantize_group_size
+                )
         self.delta = gated_delta
         self.eos_ids: tuple[int, ...] = tuple(
             json.loads((model_dir / "generation_config.json").read_text())["eos_token_id"]
@@ -398,6 +533,59 @@ class NativeModel:
         """Apply the exact erf GELU in FP32, then cast back to the input dtype."""
         return nn.gelu(x.astype(mx.float32)).astype(x.dtype)
 
+    def _quantized_layer(self, name: str) -> _QuantizedLinear | None:
+        layers = cast("dict[str, _QuantizedLinear] | None", self.__dict__.get("quantized_layers"))
+        if layers is None:
+            return None
+        return layers.get(name)
+
+    def quantize_decoder_weights(
+        self, *, bits: int, group_size: int = QUANTIZE_GROUP_SIZE
+    ) -> int:
+        """Quantize eligible decoder linear weights in ``self.weights`` in place.
+
+        Each converted projection moves from ``self.weights`` into
+        ``self.quantized_layers`` as an evaluated ``mlx.nn.QuantizedLinear`` and its
+        BF16 tensor is dropped immediately so per-shard loading never holds both forms.
+        Vision weights, embeddings, norms, convolutions and decay gates stay unquantized.
+        """
+        if bits not in {4, 8}:
+            raise InvalidInputError(f"Unsupported quantization bit width: {bits}")
+        layers = cast("dict[str, _QuantizedLinear] | None", self.__dict__.get("quantized_layers"))
+        if layers is None:
+            layers = {}
+            self.quantized_layers = layers
+        converted = 0
+        for name in list(self.weights):
+            value = self.weights[name]
+            if not _is_quantizable_decoder_weight(name, value, group_size):
+                continue
+            prefix = name.removesuffix(".weight")
+            layers[prefix] = _quantize_linear_weight(value, bits=bits, group_size=group_size)
+            del self.weights[name]
+            converted += 1
+        if converted:
+            self.quantize = "4bit" if bits == 4 else "8bit"
+            self.quantize_bits = bits
+            self.quantize_group_size = group_size
+            self._compile_ready = False
+        return converted
+
+    def weight_nbytes(self) -> int:
+        """Return total resident weight bytes across dense tensors and quantized layers."""
+        total = sum(int(tensor.nbytes) for tensor in self.weights.values())
+        layers = cast("dict[str, _QuantizedLinear] | None", self.__dict__.get("quantized_layers"))
+        if layers is not None:
+            total += sum(_quantized_layer_nbytes(layer) for layer in layers.values())
+        return total
+
+    def _project_bf16(self, x: Array, name: str) -> Array:
+        """Project ``x`` in BF16 using a quantized layer when present, else BF16 matmul."""
+        ql = self._quantized_layer(name)
+        if ql is not None:
+            return ql(x.astype(mx.bfloat16))
+        return x.astype(mx.bfloat16) @ self.weights[name + ".weight"].T
+
     def linear(self, x: Array, name: str, *, source_length: int | None = None) -> Array:
         """Apply the named linear layer (``x @ W.T`` plus optional bias) to ``(B, T, in)``.
 
@@ -405,6 +593,11 @@ class NativeModel:
         process ``x`` in row chunks pass it so the source-BF16 projection partitioning,
         which depends on the full row count, is chosen as in the unchunked source run.
         """
+        ql = self._quantized_layer(name)
+        if ql is not None:
+            bias = self.weights.get(name + ".bias")
+            product = ql(x.astype(mx.bfloat16)).astype(mx.float32)
+            return product if bias is None else product + bias.astype(mx.float32)
         weight = self.weights[name + ".weight"]
         bias = self.weights.get(name + ".bias")
         rows = x.shape[-2] if source_length is None else source_length
@@ -534,6 +727,24 @@ class NativeModel:
         mask = mx.arange(k.shape[2])[None, :] <= offset if causal else None
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
 
+    @staticmethod
+    def _attention_fast_bf16(
+        q: Array, k: Array, v: Array, *, causal: bool, offset: int = 0
+    ) -> Array:
+        """Native Metal BF16 SDPA for fast-bf16 with BF16 KV storage, returning FP32."""
+        q_bf16 = q.astype(mx.bfloat16)
+        scale = q.shape[-1] ** -0.5
+        if q.shape[2] > 1:
+            if causal and k.shape[2] != offset + q.shape[2]:
+                raise InvalidInputError("Causal attention keys must cover offset plus queries")
+            return mx.fast.scaled_dot_product_attention(
+                q_bf16, k, v, scale=scale, mask="causal" if causal else None, force_fused=True
+            ).astype(mx.float32)
+        mask = mx.arange(k.shape[2])[None, :] <= offset if causal else None
+        return mx.fast.scaled_dot_product_attention(
+            q_bf16, k, v, scale=scale, mask=mask
+        ).astype(mx.float32)
+
     def vision(self, pixels: Array) -> tuple[Array, Array]:
         """Encode one CT crop into visual features and decoder-space embeddings.
 
@@ -655,6 +866,7 @@ class NativeModel:
         gate produced alongside the queries.
         """
         batch, length, _ = x.shape
+        store_bf16_kv = self.accumulate_float32 and self.kv_cache_dtype == mx.bfloat16
         if (
             length > 1
             and self.accumulate_float32
@@ -663,7 +875,7 @@ class NativeModel:
             # Materialize the BF16 q/gate projection (half the FP32 footprint) and
             # finish Q before projecting K/V so transient prompt activations stay bounded.
             q_gate_bf16 = mx.reshape(
-                x.astype(mx.bfloat16) @ self.weights[p + ".q_proj.weight"].T,
+                self._project_bf16(x, p + ".q_proj"),
                 (batch, length, 16, 512),
             )
             mx.eval(q_gate_bf16)
@@ -697,7 +909,9 @@ class NativeModel:
             (0, 2, 1, 3),
         )
         k = self.rotary(k, positions)
-        if exact_prefix and cache_offset:
+        if store_bf16_kv:
+            k, v = k.astype(mx.bfloat16), v.astype(mx.bfloat16)
+        if exact_prefix and not store_bf16_kv and cache_offset:
             state["v"] = state["v"].astype(v.dtype)
         if length > 1:
             mx.eval(k, v)
@@ -724,16 +938,21 @@ class NativeModel:
             k, v = mx.concatenate([state["k"], k], axis=2), mx.concatenate([state["v"], v], axis=2)
         if not chunk_size:
             state.update(k=k, v=v)
-        h = mx.reshape(
-            mx.transpose(
-                self.attention(q, k, v.astype(q.dtype), causal=True, offset=offset), (0, 2, 1, 3)
-            ),
-            (batch, length, -1),
+        attn_out = (
+            self._attention_fast_bf16(q, k, v, causal=True, offset=offset)
+            if store_bf16_kv
+            else self.attention(q, k, v.astype(q.dtype), causal=True, offset=offset)
         )
+        h = mx.reshape(mx.transpose(attn_out, (0, 2, 1, 3)), (batch, length, -1))
         if length > 1:
             # Only an unbiased V is a directly widened BF16 product. K has
             # already gone through FP32 normalization and rotary encoding.
-            if exact_prefix and not cache_offset and p + ".v_proj.bias" not in self.weights:
+            if (
+                exact_prefix
+                and not store_bf16_kv
+                and not cache_offset
+                and p + ".v_proj.bias" not in self.weights
+            ):
                 state["v"] = state["v"].astype(mx.bfloat16)
             mx.eval(h, state["k"], state["v"])
         del q, k, v
@@ -778,7 +997,7 @@ class NativeModel:
         ):
             # Depthwise conv1d has independent channels, so evaluate Q, K, and V slices
             # sequentially from the BF16 projection instead of holding 8192 FP32 channels.
-            qkv_bf16 = x.astype(mx.bfloat16) @ self.weights[p + ".in_proj_qkv.weight"].T
+            qkv_bf16 = self._project_bf16(x, p + ".in_proj_qkv")
             mx.eval(qkv_bf16)
             previous = state.get("conv", mx.zeros((batch, 3, 8192), dtype=mx.float32))
             if length >= 3:
@@ -892,7 +1111,7 @@ class NativeModel:
             and (p + ".in_proj_z.bias") not in self.weights
         ):
             z_bf16 = mx.reshape(
-                x.astype(mx.bfloat16) @ self.weights[p + ".in_proj_z.weight"].T,
+                self._project_bf16(x, p + ".in_proj_z"),
                 (batch, length, 32, 128),
             )
             h_gated = _compiled_linear_gate(h, self.weights[p + ".norm.weight"], z_bf16)
@@ -921,8 +1140,12 @@ class NativeModel:
     def _can_compile_decode(self) -> bool:
         ready = cast(bool | None, getattr(self, "_compile_ready", None))
         if ready is None:
+            quantized = cast(
+                "dict[str, _QuantizedLinear] | None", self.__dict__.get("quantized_layers")
+            )
             ready = (
                 self.accumulate_float32
+                and not quantized
                 and "model.language_model.layers.0.linear_attn.in_proj_qkv.weight" in self.weights
                 and all(
                     w.dtype == mx.bfloat16
@@ -948,6 +1171,9 @@ class NativeModel:
         offset = cache.offset
         required = offset + 1
         offset_arr = mx.array(offset, dtype=mx.int32)
+        store_bf16_kv = self.kv_cache_dtype == mx.bfloat16
+        kv_dtype = mx.bfloat16 if store_bf16_kv else mx.float32
+        kv_sdpa = _compiled_full_kv_sdpa_bf16 if store_bf16_kv else _compiled_full_kv_sdpa
         for i in range(32):
             p = f"model.language_model.layers.{i}"
             st = cache.layers[i]
@@ -994,8 +1220,8 @@ class NativeModel:
                 if chunk_size:
                     capacity = cache_capacity(required, chunk_size)
                     if "k" not in st:
-                        st["k"] = mx.zeros((1, 4, capacity, 256), dtype=k.dtype)
-                        st["v"] = mx.zeros((1, 4, capacity, 256), dtype=v.dtype)
+                        st["k"] = mx.zeros((1, 4, capacity, 256), dtype=kv_dtype)
+                        st["v"] = mx.zeros((1, 4, capacity, 256), dtype=kv_dtype)
                     elif required > st["k"].shape[2]:
                         extra = capacity - st["k"].shape[2]
                         for name in ("k", "v"):
@@ -1003,17 +1229,27 @@ class NativeModel:
                                 [st[name], mx.zeros((1, 4, extra, 256), dtype=st[name].dtype)],
                                 axis=2,
                             )
-                    attn, st["k"], st["v"] = _compiled_full_kv_sdpa(
+                    attn, st["k"], st["v"] = kv_sdpa(
                         q, k, v, st["k"], st["v"], offset_arr
                     )
                 else:
                     layer_offset = 0
+                    k_step = k.astype(mx.bfloat16) if store_bf16_kv else k
+                    v_step = v.astype(mx.bfloat16) if store_bf16_kv else v
                     if "k" in st:
                         layer_offset = st["k"].shape[2]
-                        k = mx.concatenate([st["k"], k], axis=2)
-                        v = mx.concatenate([st["v"], v], axis=2)
-                    st.update(k=k, v=v)
-                    attn = self.attention(q, k, v.astype(q.dtype), causal=True, offset=layer_offset)
+                        k_step = mx.concatenate([st["k"], k_step], axis=2)
+                        v_step = mx.concatenate([st["v"], v_step], axis=2)
+                    st.update(k=k_step, v=v_step)
+                    attn = (
+                        self._attention_fast_bf16(
+                            q, k_step, v_step, causal=True, offset=layer_offset
+                        )
+                        if store_bf16_kv
+                        else self.attention(
+                            q, k_step, v_step.astype(q.dtype), causal=True, offset=layer_offset
+                        )
+                    )
                 x = _compiled_full_post(
                     x,
                     attn,

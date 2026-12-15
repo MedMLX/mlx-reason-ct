@@ -120,7 +120,7 @@ def test_session_encodes_a_rewritten_source_again(
     def load_assets(model_dir: Path) -> SmallProcessor:
         return SmallProcessor()
 
-    def load_model(model_dir: Path, *, precision: str) -> EncodingModel:
+    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> EncodingModel:
         return EncodingModel()
 
     monkeypatch.setattr(api, "_load_assets", load_assets)
@@ -157,7 +157,7 @@ def test_session_streams_the_response_as_decoded_text(
     def load_assets(model_dir: Path) -> SmallProcessor:
         return SmallProcessor()
 
-    def load_model(model_dir: Path, *, precision: str) -> SmallModel:
+    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> SmallModel:
         return SmallModel()
 
     monkeypatch.setattr(api, "_load_assets", load_assets)
@@ -194,7 +194,7 @@ def test_session_restores_report_set_when_run_record_write_fails(
     def load_assets(model_dir: Path) -> SmallProcessor:
         return SmallProcessor()
 
-    def load_model(model_dir: Path, *, precision: str) -> SmallModel:
+    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> SmallModel:
         return SmallModel()
 
     monkeypatch.setattr(api, "_load_assets", load_assets)
@@ -241,7 +241,7 @@ def test_session_keeps_failed_run_records_for_incomplete_generation(
     def load_assets(model_dir: Path) -> SmallProcessor:
         return SmallProcessor()
 
-    def load_model(model_dir: Path, *, precision: str) -> SmallModel:
+    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> SmallModel:
         return SmallModel()
 
     monkeypatch.setattr(api, "_load_assets", load_assets)
@@ -275,7 +275,7 @@ def test_session_does_not_publish_a_report_if_source_changes_during_generation(
     def load_assets(model_dir: Path) -> SmallProcessor:
         return SmallProcessor()
 
-    def load_model(model_dir: Path, *, precision: str) -> MutatingModel:
+    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> MutatingModel:
         return MutatingModel()
 
     monkeypatch.setattr(api, "_load_assets", load_assets)
@@ -356,7 +356,7 @@ def test_constrained_report_preserves_the_literal_selected_choice(
             result[..., target] = 100.0
             return result
 
-    def load_model(model_dir: Path, *, precision: str) -> ChoiceModel:
+    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> ChoiceModel:
         return ChoiceModel()
 
     monkeypatch.setattr(api, "_load_model", load_model)
@@ -547,7 +547,7 @@ def test_session_answers_each_ct_from_its_own_state(
     def load_assets(model_dir: Path) -> TwoCTProcessor:
         return TwoCTProcessor()
 
-    def load_model(model_dir: Path, *, precision: str) -> TwoCTModel:
+    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> TwoCTModel:
         return TwoCTModel()
 
     monkeypatch.setattr(api, "_load_assets", load_assets)
@@ -597,7 +597,7 @@ def test_generation_bounds_and_restores_caller_cache_limit(
     def load_assets(model_dir: Path) -> SmallProcessor:
         return SmallProcessor()
 
-    def load_model(model_dir: Path, *, precision: str) -> RecordingModel:
+    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> RecordingModel:
         return RecordingModel(fail=fail_flag["value"])
 
     monkeypatch.setattr(api, "_load_assets", load_assets)

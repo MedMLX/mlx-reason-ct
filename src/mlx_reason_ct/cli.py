@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, cast
 from medmlx_core.files import publish
 
 from mlx_reason_ct._payloads import JsonValue
-from mlx_reason_ct.api import PRECISION_PROFILES, CTSession, write_report
+from mlx_reason_ct.api import (
+    KV_CACHE_DTYPES,
+    PRECISION_PROFILES,
+    QUANTIZE_MODES,
+    CTSession,
+    write_report,
+)
 from mlx_reason_ct.errors import InvalidInputError
 from mlx_reason_ct.mlx_weights import MANIFEST, RUNTIME_FILES, SHARDS, read_manifest
 from mlx_reason_ct.response import THINK_END, write_private_file
@@ -62,6 +68,18 @@ def main() -> int:
         command.add_argument("--max-new-tokens", type=int, default=1024)
         command.add_argument(
             "--precision", choices=tuple(PRECISION_PROFILES), default="fast-bf16"
+        )
+        command.add_argument(
+            "--quantize",
+            choices=QUANTIZE_MODES,
+            default="none",
+            help="Opt-in affine weight quantization for Qwen3.5 decoder layers (fast-bf16)",
+        )
+        command.add_argument(
+            "--kv-cache-dtype",
+            choices=KV_CACHE_DTYPES,
+            default=None,
+            help="KV cache storage dtype under fast-bf16 (defaults to bfloat16 when quantized)",
         )
         command.add_argument(
             "--overwrite", action="store_true", help="Replace existing report files"
@@ -130,6 +148,8 @@ def main() -> int:
             enable_thinking=args.enable_thinking,
             max_new_tokens=args.max_new_tokens,
             precision=args.precision,
+            quantize=args.quantize,
+            kv_cache_dtype=args.kv_cache_dtype,
             history=history,
             tools=cast("Sequence[Mapping[str, JsonValue]] | None", _json_file(args.tools)),
             tool_history=cast(
@@ -199,7 +219,11 @@ def _chat(args: argparse.Namespace) -> None:
     history: list[tuple[str, str]] = []
     region = None if args.anatomy_region == "none" else args.anatomy_region
     with CTSession(
-        weights_path=args.model_dir, precision=args.precision, prefill_reuse=args.prefill_reuse,
+        weights_path=args.model_dir,
+        precision=args.precision,
+        quantize=args.quantize,
+        kv_cache_dtype=args.kv_cache_dtype,
+        prefill_reuse=args.prefill_reuse,
     ) as session:
         while True:
             if interactive:

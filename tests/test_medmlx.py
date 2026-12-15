@@ -32,6 +32,10 @@ OPEN_TOOL = {
     [
         {"image_path": "ct.png"},
         {"precision": "float16"},
+        {"quantize": "3bit"},
+        {"precision": "source-bf16", "quantize": "4bit"},
+        {"kv_cache_dtype": "float16"},
+        {"precision": "source-bf16", "kv_cache_dtype": "float32"},
         {"max_new_tokens": 0},
         {"enable_thinking": "false"},
         {"output_dir": "existing"},
@@ -48,6 +52,10 @@ OPEN_TOOL = {
     ids=[
         "suffix",
         "choice",
+        "quantize-choice",
+        "quantize-source-bf16",
+        "kv-cache-dtype-choice",
+        "kv-cache-source-bf16",
         "range",
         "boolean",
         "existing-output",

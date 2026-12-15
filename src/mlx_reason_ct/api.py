@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock, RLock
 from time import perf_counter
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.files import PathLike, input_file, publish
 from medmlx_core.outputs import artifact
@@ -51,10 +51,15 @@ DEFAULT_PROMPTS = {
     None: "Write a structured CT report.",
 }
 
+type QuantizeMode = Literal["none", "8bit", "4bit"]
+type KVCacheDtype = Literal["float32", "bfloat16"]
+
 PRECISION_PROFILES: dict[str, str] = {
     "fast-bf16": "bfloat16_matmul",
     "source-bf16": "source_bfloat16",
 }
+QUANTIZE_MODES: tuple[QuantizeMode, ...] = ("none", "8bit", "4bit")
+KV_CACHE_DTYPES: tuple[KVCacheDtype, ...] = ("float32", "bfloat16")
 # 2 GiB holds one prefill layer's working set without reallocation churn while
 # bounding buffer growth from FP32 shard loading and vision encoding.
 _CACHE_LIMIT_BYTES = 2 << 30
@@ -88,16 +93,37 @@ def _load_assets(model_dir: Path) -> Processor:
         ) from error
 
 
-def _load_model(model_dir: Path, *, precision: str) -> NativeModel:
+def _load_model(
+    model_dir: Path,
+    *,
+    precision: str,
+    quantize: QuantizeMode = "none",
+    kv_cache_dtype: KVCacheDtype | None = None,
+) -> NativeModel:
     from mlx_reason_ct.mlx_model import NativeModel
 
     try:
-        return NativeModel(model_dir, precision=precision)
+        return NativeModel(
+            model_dir,
+            precision=precision,
+            quantize=quantize,
+            kv_cache_dtype=kv_cache_dtype,
+        )
     except (InvalidInputError, OSError, ValueError, KeyError, RuntimeError) as error:
         raise AssetNotReadyError(
             f"Cannot load NV-Reason-CT FP32 tensors at {model_dir}: {error}",
             hint="Verify the converted bundle with mlx-reason-ct verify --model-dir PATH.",
         ) from error
+
+
+def _effective_kv_cache_dtype(
+    precision: str, quantize: str, kv_cache_dtype: str | None
+) -> str:
+    if precision == "source-bf16":
+        return "bfloat16"
+    if kv_cache_dtype is not None:
+        return kv_cache_dtype
+    return "bfloat16" if quantize != "none" else "float32"
 
 
 def validate_generation_options(
@@ -113,6 +139,8 @@ def validate_generation_options(
     tool_history: Sequence[Mapping[str, str]] | None = None,
     response_choices: Sequence[str] | None = None,
     tool_choice: str | None = None,
+    quantize: str = "none",
+    kv_cache_dtype: str | None = None,
 ) -> tuple[str, tuple[tuple[str, str], ...], tuple[str, ...] | None]:
     """Check the generation options.
 
@@ -127,6 +155,20 @@ def validate_generation_options(
     if not isinstance(cast(object, precision), str) or precision not in PRECISION_PROFILES:
         raise InvalidInputError(
             "Unsupported NV-Reason-CT MLX precision profile; choose fast-bf16 or source-bf16."
+        )
+    if not isinstance(cast(object, quantize), str) or quantize not in QUANTIZE_MODES:
+        raise InvalidInputError("quantize must be none, 8bit, or 4bit")
+    if quantize != "none" and precision != "fast-bf16":
+        raise InvalidInputError("quantize='8bit' and '4bit' require precision='fast-bf16'")
+    if kv_cache_dtype is not None and (
+        not isinstance(cast(object, kv_cache_dtype), str)
+        or kv_cache_dtype not in KV_CACHE_DTYPES
+    ):
+        raise InvalidInputError("kv_cache_dtype must be float32, bfloat16, or None")
+    if precision == "source-bf16" and kv_cache_dtype == "float32":
+        raise InvalidInputError(
+            "precision='source-bf16' uses native BF16 KV caches; omit kv_cache_dtype "
+            "or choose bfloat16"
         )
     if anatomy_region is not None and (
         not isinstance(cast(object, anatomy_region), str)
@@ -426,6 +468,8 @@ def write_report(
     enable_thinking: bool = False,
     max_new_tokens: int = 1024,
     precision: str = "fast-bf16",
+    quantize: QuantizeMode = "none",
+    kv_cache_dtype: KVCacheDtype | None = None,
     overwrite: bool = False,
     history: Sequence[tuple[str, str]] | None = None,
     tools: Sequence[Mapping[str, JsonValue]] | None = None,
@@ -483,6 +527,8 @@ def write_report(
         tool_history=tool_history,
         response_choices=response_choices,
         tool_choice=tool_choice,
+        quantize=quantize,
+        kv_cache_dtype=kv_cache_dtype,
     )
     model_dir = Path(model_dir).expanduser()
     output_dir = Path(output_dir).expanduser().resolve()
@@ -509,7 +555,12 @@ def write_report(
         started = perf_counter()
         mx.reset_peak_memory()
         with _bounded_cache_limit(mx):
-            model = _load_model(model_dir, precision=native_profile)
+            model = _load_model(
+                model_dir,
+                precision=native_profile,
+                quantize=quantize,
+                kv_cache_dtype=kv_cache_dtype,
+            )
             features, embeddings = model.vision(mx.array(pixels))
             if not bool(mx.all(mx.isfinite(embeddings)).item()):
                 raise ModelExecutionError("NV-Reason-CT produced nonfinite image embeddings")
@@ -542,6 +593,8 @@ def write_report(
         peak_mlx_memory_bytes=peak_mlx_memory_bytes,
         started=started,
         precision=precision,
+        quantize=quantize,
+        kv_cache_dtype=kv_cache_dtype,
         anatomy_region=anatomy_region,
         prior_turns=len(resolved_history) + len(tool_history or ()) // 2,
         overwrite=overwrite,
@@ -564,6 +617,8 @@ def _finish_report(
     peak_mlx_memory_bytes: int,
     started: float,
     precision: str,
+    quantize: str = "none",
+    kv_cache_dtype: str | None = None,
     anatomy_region: str | None,
     prior_turns: int,
     overwrite: bool,
@@ -578,6 +633,8 @@ def _finish_report(
             "elapsed_s": round(perf_counter() - started, 4),
             "peak_mlx_memory_bytes": peak_mlx_memory_bytes,
             "precision": precision,
+            "quantize": quantize,
+            "kv_cache_dtype": _effective_kv_cache_dtype(precision, quantize, kv_cache_dtype),
             "learned_weight_dtype": str(model.dtype),
             "decoder_arithmetic": {"source-bf16": "bfloat16", "fast-bf16": "bfloat16_matmul"}[
                 precision
@@ -752,11 +809,23 @@ class CTSession:
         *,
         weights_path: PathLike | None = None,
         precision: str = "fast-bf16",
+        quantize: QuantizeMode = "none",
+        kv_cache_dtype: KVCacheDtype | None = None,
         cache_chunk_size: int = 256,
         prefill_reuse: str = "exact",
     ) -> None:
         """Check the options, then resolve (downloading if omitted) the weights."""
-        validate_generation_options(None, None, False, 512, False, precision, None)
+        validate_generation_options(
+            None,
+            None,
+            False,
+            512,
+            False,
+            precision,
+            None,
+            quantize=quantize,
+            kv_cache_dtype=kv_cache_dtype,
+        )
         cache_capacity(0, cache_chunk_size)
         if prefill_reuse not in ("exact", "fast"):
             raise InvalidInputError('prefill_reuse must be "exact" or "fast"')
@@ -764,6 +833,8 @@ class CTSession:
             raise InvalidInputError('prefill_reuse="fast" requires precision="fast-bf16"')
         self._model_dir = model_folder("mlx-reason-ct", weights_path)
         self._precision = precision
+        self._quantize: QuantizeMode = quantize
+        self._kv_cache_dtype: KVCacheDtype | None = kv_cache_dtype
         self._chunk_size = cache_chunk_size
         self._processor: Processor | None = None
         self._model: NativeModel | None = None
@@ -809,7 +880,12 @@ class CTSession:
         pixels, crop = self._processor.image(source, anatomy_region)
         if self._model is None:
             profile = PRECISION_PROFILES[self._precision]
-            self._model = _load_model(self._model_dir, precision=profile)
+            self._model = _load_model(
+                self._model_dir,
+                precision=profile,
+                quantize=self._quantize,
+                kv_cache_dtype=self._kv_cache_dtype,
+            )
         else:
             self._model.restore_vision()
         features, embeddings = self._model.vision(mx.array(pixels))
@@ -873,6 +949,8 @@ class CTSession:
                 tool_history=tool_history,
                 response_choices=response_choices,
                 tool_choice=tool_choice,
+                quantize=self._quantize,
+                kv_cache_dtype=self._kv_cache_dtype,
             )
             directory = Path(output_dir).expanduser().resolve()
             files = ReportFiles(directory)
@@ -924,6 +1002,8 @@ class CTSession:
                 peak_mlx_memory_bytes=peak_mlx_memory_bytes,
                 started=started,
                 precision=self._precision,
+                quantize=self._quantize,
+                kv_cache_dtype=self._kv_cache_dtype,
                 anatomy_region=anatomy_region,
                 prior_turns=len(resolved_history) + len(tool_history or ()) // 2,
                 overwrite=overwrite,
