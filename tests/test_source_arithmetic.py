@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
@@ -22,6 +23,7 @@ except MissingDependencyError as error:
 
 if TYPE_CHECKING:
     from mlx_reason_ct._native_types import Array
+    from mlx_reason_ct.mlx_model import NativeModel
 
 
 class DecayReference(TypedDict):
@@ -186,13 +188,14 @@ def test_native_decay_scan_matches_mac_reference(reference: ArithmeticReference,
 
 @pytest.mark.parametrize("mixed", [False, True])
 def test_native_layer_norm_respects_precision_and_affine_math(
-    reference: ArithmeticReference, mixed: bool
+    reference: ArithmeticReference,
+    mixed: bool,
+    bare_native_model: Callable[..., NativeModel],
 ) -> None:
-    from mlx_reason_ct.mlx_model import NativeModel, mx
+    from mlx_reason_ct.mlx_model import mx
 
     case = reference["layer_norm"]
-    model = object.__new__(NativeModel)
-    model.accumulate_float32 = mixed
+    model = bare_native_model("bfloat16_matmul" if mixed else "source_bfloat16")
     model.weights = {
         "norm.weight": mx.array(case["weight"], dtype=mx.bfloat16),
         "norm.bias": mx.array(case["bias"], dtype=mx.bfloat16),
@@ -254,15 +257,15 @@ def test_native_rms_mean_matches_mac_reference(
 @pytest.mark.parametrize("tower", ["vision3d", "language_model"])
 @pytest.mark.parametrize("precision", ["bfloat16_matmul", "source_bfloat16"])
 def test_native_projection_respects_profile_operands_and_output_dtype(
-    reference: ArithmeticReference, tower: str, precision: str
+    reference: ArithmeticReference,
+    tower: str,
+    precision: str,
+    bare_native_model: Callable[..., NativeModel],
 ) -> None:
-    from mlx_reason_ct.mlx_model import NativeModel, mx
+    from mlx_reason_ct.mlx_model import mx
 
     case = reference["projection"]
-    model = object.__new__(NativeModel)
-    model.precision = precision
-    model.accumulate_float32 = precision == "bfloat16_matmul"
-    model.dtype = mx.bfloat16
+    model = bare_native_model(precision)
     name = (
         "model.vision3d.projection"
         if tower == "vision3d"

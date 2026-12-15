@@ -333,10 +333,6 @@ class NativeModel:
     holds the source values exactly.
     """
 
-    quantize: QuantizeMode = "none"
-    quantize_bits: int | None = None
-    quantize_group_size: int = QUANTIZE_GROUP_SIZE
-    kv_cache_dtype: Dtype = mx.float32
     delta = gated_delta
 
     def __init__(
@@ -534,10 +530,7 @@ class NativeModel:
         return nn.gelu(x.astype(mx.float32)).astype(x.dtype)
 
     def _quantized_layer(self, name: str) -> _QuantizedLinear | None:
-        layers = cast("dict[str, _QuantizedLinear] | None", self.__dict__.get("quantized_layers"))
-        if layers is None:
-            return None
-        return layers.get(name)
+        return self.quantized_layers.get(name)
 
     def quantize_decoder_weights(
         self, *, bits: int, group_size: int = QUANTIZE_GROUP_SIZE
@@ -551,10 +544,7 @@ class NativeModel:
         """
         if bits not in {4, 8}:
             raise InvalidInputError(f"Unsupported quantization bit width: {bits}")
-        layers = cast("dict[str, _QuantizedLinear] | None", self.__dict__.get("quantized_layers"))
-        if layers is None:
-            layers = {}
-            self.quantized_layers = layers
+        layers = self.quantized_layers
         converted = 0
         for name in list(self.weights):
             value = self.weights[name]
@@ -574,10 +564,9 @@ class NativeModel:
     def weight_nbytes(self) -> int:
         """Return total resident weight bytes across dense tensors and quantized layers."""
         total = sum(int(tensor.nbytes) for tensor in self.weights.values())
-        layers = cast("dict[str, _QuantizedLinear] | None", self.__dict__.get("quantized_layers"))
-        if layers is not None:
-            total += sum(_quantized_layer_nbytes(layer) for layer in layers.values())
-        return total
+        return total + sum(
+            _quantized_layer_nbytes(layer) for layer in self.quantized_layers.values()
+        )
 
     def _project_bf16(self, x: Array, name: str) -> Array:
         """Project ``x`` in BF16 using a quantized layer when present, else BF16 matmul."""
@@ -1140,12 +1129,9 @@ class NativeModel:
     def _can_compile_decode(self) -> bool:
         ready = cast(bool | None, getattr(self, "_compile_ready", None))
         if ready is None:
-            quantized = cast(
-                "dict[str, _QuantizedLinear] | None", self.__dict__.get("quantized_layers")
-            )
             ready = (
                 self.accumulate_float32
-                and not quantized
+                and not self.quantized_layers
                 and "model.language_model.layers.0.linear_attn.in_proj_qkv.weight" in self.weights
                 and all(
                     w.dtype == mx.bfloat16

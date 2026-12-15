@@ -2,7 +2,7 @@
 
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib import import_module
 from pathlib import Path
 from typing import cast
@@ -417,11 +417,11 @@ def ct_prompt(before: list[int], after: list[int]) -> VolumePrompt:
 
 
 @pytest.mark.parametrize(("chunk_size", "biased"), [(256, False), (0, True)])
-def test_exact_prefix_preserves_attention_and_cache(chunk_size: int, biased: bool) -> None:
+def test_exact_prefix_preserves_attention_and_cache(
+    chunk_size: int, biased: bool, bare_native_model: Callable[..., NativeModel]
+) -> None:
     """A short continuation must preserve every K/V and the question's attention output."""
-    model = object.__new__(NativeModel)
-    model.precision = "bfloat16_matmul"
-    model.accumulate_float32 = True
+    model = bare_native_model()
     model.text_inv_freq = mx.array(np.linspace(1, 0.001, 32, dtype=np.float32))
     rng = np.random.default_rng(1941)
 

@@ -87,10 +87,12 @@ folder; it takes:
 | `--tool-history` | A JSON file of assistant and tool turns, ending in a tool result |
 | `--max-new-tokens` | 1–8192 (default 1024) |
 | `--precision` | A profile from [Precision](#precision) |
+| `--quantize` | `none` (the default), `8bit` or `4bit`; see [Quantization](#quantization) |
+| `--kv-cache-dtype` | `float32` or `bfloat16`; see [Quantization](#quantization) |
 | `--overwrite` | Replaces existing outputs |
 
 `chat` takes `--anatomy-region`, `--enable-thinking`, `--max-new-tokens`, `--precision`,
-`--overwrite` and `--prefill-reuse` (see [Several questions or several CTs](#several-questions-or-several-cts)).
+`--quantize`, `--kv-cache-dtype`, `--overwrite` and `--prefill-reuse` (see [Several questions or several CTs](#several-questions-or-several-cts)).
 
 ### Inputs and outputs
 
@@ -141,6 +143,27 @@ Both profiles use NVIDIA's BF16 weights unchanged. The published bundle stores t
 FP32 without retraining.
 Decoding is greedy.
 
+### Quantization
+
+`run` and `load_model` take `quantize` and `kv_cache_dtype` (`--quantize` and
+`--kv-cache-dtype` on the command line); both require `precision="fast-bf16"` and are off by
+default. Quantization stores the language decoder's linear weights as MLX affine
+integers in groups of 64. The vision encoder, embeddings, norms and recurrent decay gates
+keep their precision.
+
+| Option | Values | Effect |
+| --- | --- | --- |
+| `quantize` | `"none"` (default), `"8bit"`, `"4bit"` | Lowers peak memory; the logits change |
+| `kv_cache_dtype` | `None` (default), `"float32"`, `"bfloat16"` | Storage dtype of the full-attention KV cache; `None` gives `bfloat16` when quantized and `float32` otherwise |
+
+| `quantize` | Peak MLX memory | Greedy tokens against `none` | Largest first-step logit difference |
+| --- | ---: | --- | ---: |
+| `none` | 11.26 GB | Reference | 0 |
+| `8bit` | 7.51 GB | Same 32 | 0.51 |
+| `4bit` | 5.73 GB | Same 32 | 3.55 |
+
+Measured on an abdominal CT (HCC_063) over the first 32 greedy tokens.
+
 ### Several questions or several CTs
 
 ```python
@@ -160,7 +183,8 @@ with load_model() as session:
         session.run(image_path=f"{case}.nii.gz", output_dir=f"out/{case}")
 ```
 
-`load_model` takes `weights_path`, `precision`, `cache_chunk_size` and `prefill_reuse`;
+`load_model` takes `weights_path`, `precision`, `quantize`, `kv_cache_dtype`,
+`cache_chunk_size` and `prefill_reuse`;
 each `session.run` takes the other arguments of `run`, the CT included. The model loads on
 the first call. Each CT is encoded on its first call and kept for the calls about it that
 follow; a call about another CT reloads only the visual weights (0.59 GB of the 17 GB

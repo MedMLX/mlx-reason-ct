@@ -581,12 +581,16 @@ def write_report(
                 constraint=constraint,
             )
         peak_mlx_memory_bytes = int(mx.get_peak_memory())
+    weight_dtype = str(model.dtype)
+    # A failed run raises from _finish_report; this frame stays in that traceback, and
+    # the traceback cycles through the exception, so a local model would outlive the call.
+    del model
     return _finish_report(
         source,
         output_dir,
         files,
         processor,
-        model,
+        weight_dtype,
         crop,
         tokens,
         metrics,
@@ -609,7 +613,7 @@ def _finish_report(
     output_dir: Path,
     files: ReportFiles,
     processor: Processor,
-    model: NativeModel,
+    weight_dtype: str,
     crop: CTCrop,
     tokens: list[int],
     metrics: dict[str, object],
@@ -635,7 +639,7 @@ def _finish_report(
             "precision": precision,
             "quantize": quantize,
             "kv_cache_dtype": _effective_kv_cache_dtype(precision, quantize, kv_cache_dtype),
-            "learned_weight_dtype": str(model.dtype),
+            "learned_weight_dtype": weight_dtype,
             "decoder_arithmetic": {"source-bf16": "bfloat16", "fast-bf16": "bfloat16_matmul"}[
                 precision
             ],
@@ -995,7 +999,7 @@ class CTSession:
                 directory,
                 files,
                 processor,
-                model,
+                str(model.dtype),
                 ct.crop,
                 tokens,
                 metrics,
