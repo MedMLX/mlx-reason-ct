@@ -2,7 +2,7 @@
 
 import platform
 from importlib.metadata import version
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -27,7 +27,7 @@ def import_mlx() -> "MlxRuntime":
     )
 
     try:
-        return cast("MlxRuntime", shared_import_mlx())
+        return shared_import_mlx()
     except (ImportError, OSError) as error:
         raise MissingDependencyError(
             "NV-Reason-CT cannot load the MLX Metal runtime; "
