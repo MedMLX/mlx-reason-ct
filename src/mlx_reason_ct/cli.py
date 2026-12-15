@@ -197,12 +197,9 @@ def _chat(args: argparse.Namespace) -> None:
     if interactive:
         print("Ask about the CT. An empty line or Ctrl-D ends the conversation.")
     history: list[tuple[str, str]] = []
+    region = None if args.anatomy_region == "none" else args.anatomy_region
     with CTSession(
-        image_path=args.input,
-        weights_path=args.model_dir,
-        anatomy_region=None if args.anatomy_region == "none" else args.anatomy_region,
-        precision=args.precision,
-        prefill_reuse=args.prefill_reuse,
+        weights_path=args.model_dir, precision=args.precision, prefill_reuse=args.prefill_reuse,
     ) as session:
         while True:
             if interactive:
@@ -224,8 +221,10 @@ def _chat(args: argparse.Namespace) -> None:
 
             try:
                 result = session.run(
+                    image_path=args.input,
                     output_dir=args.output_dir / f"turn-{len(history) + 1:03d}",
                     prompt=question,
+                    anatomy_region=region,
                     history=history,
                     enable_thinking=args.enable_thinking,
                     max_new_tokens=args.max_new_tokens,

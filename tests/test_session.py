@@ -1,4 +1,4 @@
-"""A fixed-CT session must not reuse embeddings after its source changes."""
+"""A loaded session must encode each CT, and never reuse one CT's state for another."""
 
 import json
 import os
@@ -81,6 +81,9 @@ class SmallModel:
     def release_vision(self) -> None:
         """Implement the prepared model's release boundary; this fixture owns no visual weights."""
 
+    def restore_vision(self) -> None:
+        """Implement the reload boundary; this fixture owns no visual weights."""
+
     def embed(self, ids: Array) -> Array:
         return mx.zeros((*ids.shape, 1))
 
@@ -100,25 +103,35 @@ class SmallModel:
         return mx.array([[[2.0, 0.0] if self._steps == 1 else [0.0, 2.0]]])
 
 
-def test_session_rejects_source_rewrite_with_preserved_size_and_mtime(
+def test_session_encodes_a_rewritten_source_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "ct.nii"
     write_ct(source)
     model_dir = tmp_path / "model"
     model_dir.mkdir()
+    encoded: list[float] = []
+
+    class EncodingModel(SmallModel):
+        def vision(self, pixels: Array) -> tuple[Array, Array]:
+            encoded.append(float(np.asarray(pixels).sum()))
+            return super().vision(pixels)
 
     def load_assets(model_dir: Path) -> SmallProcessor:
         return SmallProcessor()
 
-    def load_model(model_dir: Path, *, precision: str) -> SmallModel:
-        return SmallModel()
+    def load_model(model_dir: Path, *, precision: str) -> EncodingModel:
+        return EncodingModel()
 
     monkeypatch.setattr(api, "_load_assets", load_assets)
     monkeypatch.setattr(api, "_load_model", load_model)
-    with api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session:
-        session.run(output_dir=tmp_path / "first", max_new_tokens=2)
-        session.run(output_dir=tmp_path / "unchanged", max_new_tokens=2)
+    with api.CTSession(weights_path=model_dir) as session:
+        for name in ("first", "unchanged"):
+            session.run(
+                image_path=source, anatomy_region=None, output_dir=tmp_path / name,
+                max_new_tokens=2,
+            )
+        assert len(encoded) == 1
         original = source.stat()
         write_ct(source, changed=True)
         os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
@@ -128,8 +141,11 @@ def test_session_rejects_source_rewrite_with_preserved_size_and_mtime(
             original.st_size,
             original.st_mtime_ns,
         )
-        with pytest.raises(InvalidInputError, match="CT file changed"):
-            session.run(output_dir=tmp_path / "changed", max_new_tokens=2)
+        session.run(
+            image_path=source, anatomy_region=None, output_dir=tmp_path / "changed",
+            max_new_tokens=2,
+        )
+    assert len(encoded) == 2 and encoded[0] != encoded[1]
 
 
 def test_session_streams_the_response_as_decoded_text(
@@ -147,8 +163,11 @@ def test_session_streams_the_response_as_decoded_text(
     monkeypatch.setattr(api, "_load_assets", load_assets)
     monkeypatch.setattr(api, "_load_model", load_model)
     pieces: list[str] = []
-    with api.CTSession(image_path=source, weights_path=tmp_path, anatomy_region=None) as session:
-        result = session.run(output_dir=tmp_path / "out", max_new_tokens=2, on_text=pieces.append)
+    with api.CTSession(weights_path=tmp_path) as session:
+        result = session.run(
+            image_path=source, anatomy_region=None, output_dir=tmp_path / "out",
+            max_new_tokens=2, on_text=pieces.append,
+        )
     assert "".join(pieces) == cast(dict[str, object], result["details"])["report"] == "finding"
 
     # A character split across tokens is delivered once, when its last byte arrives.
@@ -196,10 +215,13 @@ def test_session_restores_report_set_when_run_record_write_fails(
 
     monkeypatch.setattr(api, "write_private_file", fail_run)
     with (
-        api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session,
+        api.CTSession(weights_path=model_dir) as session,
         pytest.raises(OSError, match="injected run record failure"),
     ):
-        session.run(output_dir=output_dir, max_new_tokens=2, overwrite=True)
+        session.run(
+            image_path=source, anatomy_region=None, output_dir=output_dir, max_new_tokens=2,
+            overwrite=True,
+        )
 
     for path in paths:
         if preexisting:
@@ -226,10 +248,10 @@ def test_session_keeps_failed_run_records_for_incomplete_generation(
     monkeypatch.setattr(api, "_load_model", load_model)
     output_dir = tmp_path / "report"
     with (
-        api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session,
+        api.CTSession(weights_path=model_dir) as session,
         pytest.raises(ModelExecutionError, match="incomplete response"),
     ):
-        session.run(output_dir=output_dir, max_new_tokens=1)
+        session.run(image_path=source, anatomy_region=None, output_dir=output_dir, max_new_tokens=1)
 
     assert (output_dir / "report.txt").read_text(encoding="utf-8") == "finding\n"
     assert (output_dir / "model_response.json").is_file()
@@ -260,10 +282,10 @@ def test_session_does_not_publish_a_report_if_source_changes_during_generation(
     monkeypatch.setattr(api, "_load_model", load_model)
     output_dir = tmp_path / "report"
     with (
-        api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as session,
+        api.CTSession(weights_path=model_dir) as session,
         pytest.raises(InvalidInputError, match="CT file changed"),
     ):
-        session.run(output_dir=output_dir, max_new_tokens=2)
+        session.run(image_path=source, anatomy_region=None, output_dir=output_dir, max_new_tokens=2)
     assert not (output_dir / "run.json").exists()
 
 
@@ -464,6 +486,88 @@ def test_kept_prefill_serves_only_prompts_that_start_with_its_tokens(fast: bool)
     assert reused[1] == reused[3] and cast(int, reused[1]) > 0
 
 
+def test_session_answers_each_ct_from_its_own_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every CT shares the prompt tokens, so a kept prefill must never serve another CT."""
+    first, second = tmp_path / "first.nii", tmp_path / "second.nii"
+    for path in (first, second):
+        path.write_bytes(b"read by the stand-in processor only")
+    level = {first: 3.0, second: 5.0}
+    inputs = ct_prompt([1, 2, 3], [4, 5, 6])
+    calls: list[str] = []
+
+    class TwoCTProcessor(SmallProcessor):
+        def image(self, source: Path, region: str | None) -> tuple[np.ndarray, CTCrop]:
+            values = np.full((1, 1, 1), level[source], dtype=np.float32)
+            crop = CTCrop(values, np.eye(4), np.eye(4), np.eye(4), (1, 1, 1), ((0, 0),) * 3,
+                          (0, 0, 0), None)
+            return values[None, None], crop
+
+        def prompt(
+            self, question: str, enable_thinking: bool, history: Sequence[tuple[str, str]],
+            **_tool_context: object,
+        ) -> VolumePrompt:
+            return inputs
+
+    class TwoCTModel(RunningModel):
+        """Encode a CT as its level; answer from the state, then end."""
+
+        dtype = mx.float32
+        generating = False
+
+        def vision(self, pixels: Array) -> tuple[Array, Array]:
+            calls.append("vision")
+            embeddings = mx.full((1, 4913, 1), float(np.asarray(pixels).reshape(-1)[0]))
+            return embeddings, embeddings
+
+        def release_vision(self) -> None:
+            calls.append("release")
+
+        def restore_vision(self) -> None:
+            calls.append("restore")
+
+        def decode(
+            self, embeddings: Array, positions: Array, cache: DecoderCache | None = None,
+            *, exact_prefix: bool = False,
+        ) -> tuple[Array, DecoderCache]:
+            self.generating = embeddings.shape[1] == 1
+            return super().decode(embeddings, positions, cache, exact_prefix=exact_prefix)
+
+        def logits(self, hidden: Array) -> Array:
+            # Eleven answers: the 4,608-token kept prefill's position sum is a multiple of 7.
+            scores = np.zeros((1, 1, 12), dtype=np.float32)
+            scores[0, 0, 0 if self.generating else 1 + int(np.asarray(hidden)[0, -1, 0]) % 11] = 1
+            return mx.array(scores)
+
+    def one_shot(source: Path) -> list[int]:
+        embeddings = mx.full((1, 4913, 1), level[source])
+        return api.generate(TwoCTModel(), inputs, embeddings, max_new_tokens=4)[0]
+
+    def load_assets(model_dir: Path) -> TwoCTProcessor:
+        return TwoCTProcessor()
+
+    def load_model(model_dir: Path, *, precision: str) -> TwoCTModel:
+        return TwoCTModel()
+
+    monkeypatch.setattr(api, "_load_assets", load_assets)
+    monkeypatch.setattr(api, "_load_model", load_model)
+    assert one_shot(first) != one_shot(second)
+    with api.CTSession(weights_path=tmp_path) as session:
+        for index, source in enumerate((first, second, first, first)):
+            details = cast(
+                dict[str, object],
+                session.run(
+                    image_path=source, anatomy_region=None, output_dir=tmp_path / str(index),
+                    max_new_tokens=4,
+                )["details"],
+            )
+            generation = cast(dict[str, object], details["generation"])
+            assert details["generated_token_ids"] == one_shot(source)
+            assert (generation["reused_prefix_tokens"] == 0) == (index < 3)
+    assert calls == ["vision", "release"] + ["restore", "vision", "release"] * 2
+
+
 @pytest.mark.parametrize("caller_limit", [512 << 20, 4 << 30], ids=["below_2gib", "above_2gib"])
 def test_generation_bounds_and_restores_caller_cache_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_limit: int
@@ -506,10 +610,13 @@ def test_generation_bounds_and_restores_caller_cache_limit(
         assert mx.set_cache_limit(caller_limit) == caller_limit
         fail_flag["value"] = True
         with (
-            api.CTSession(image_path=source, weights_path=model_dir, anatomy_region=None) as sess,
+            api.CTSession(weights_path=model_dir) as sess,
             pytest.raises(ModelExecutionError, match="injected vision failure"),
         ):
-            sess.run(output_dir=tmp_path / "out_fail", max_new_tokens=2)
+            sess.run(
+                image_path=source, anatomy_region=None, output_dir=tmp_path / "out_fail",
+                max_new_tokens=2,
+            )
         assert mx.set_cache_limit(caller_limit) == caller_limit
         assert len(observed_limits) == 2
         expected_cap = min(caller_limit, 2 << 30)

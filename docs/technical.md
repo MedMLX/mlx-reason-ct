@@ -76,6 +76,33 @@ recomputation for four distinct questions. The reference chest report also
 matched each chip's original output, 208 tokens on the M5 Max and 226 on
 the M1 Max.
 
+### Several CTs in one session
+
+A session keeps the decoder loaded from one CT to the next. A call about another
+CT first drops the kept CT's embeddings and prefill state. The prefill state must
+go: it is matched on prompt tokens alone, and every CT has the same placeholder
+tokens. The call then reloads the vision shard, the 378 `model.vision3d.*` tensors
+(0.59 GB FP32, held as BF16), encodes the new CT and releases the shard again.
+
+Two LUNA16 chest CTs, `nodule_01_25mm` and `nodule_03_20mm`, default chest report,
+`fast-bf16`, M5 Max, MLX 0.32.5. One-shot runs used a fresh process per CT; sessions
+ran both CTs in one process, in both orders, directly and through MedMLX's cohort
+worker.
+
+| Measurement | One-shot | Session |
+| :--- | ---: | ---: |
+| Peak MLX memory per case | 11.26 GB | 11.13 GB |
+| Peak process footprint | 13.44–13.55 GB | 13.41–13.53 GB |
+| Weights read per CT | 17.4 GB | 0.59 GB |
+| Weight loading, shards in the page cache | 0.55 s | 0.03 s |
+
+- Embeddings encoded after a vision reload were bit-identical to a fresh model's,
+  in both orders.
+- `report.txt` matched the one-shot report byte for byte, and the response and run
+  record matched except for elapsed time, peak memory and host details: 230 and
+  251 tokens.
+- The session's peak is the first-call peak of the exact prefill split above.
+
 ### Earlier session measurements
 
 These results used the previous exact split, which repeated 2,561–4,608 CT

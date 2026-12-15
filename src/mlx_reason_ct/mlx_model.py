@@ -31,7 +31,7 @@ from mlx_reason_ct.bf16_gemv import gemv
 from mlx_reason_ct.chunk_delta import chunk_delta
 from mlx_reason_ct.errors import InvalidInputError
 from mlx_reason_ct.generation_state import cache_capacity
-from mlx_reason_ct.mlx_weights import SHARDS
+from mlx_reason_ct.mlx_weights import SHARDS, VISION_SHARD
 from mlx_reason_ct.runtime import import_mlx
 
 mx: MlxRuntime = import_mlx()
@@ -260,31 +260,17 @@ class NativeModel:
         # bfloat16_matmul keeps activations, norms, recurrence and caches in FP32
         # and feeds learned projections to native BF16 matmuls.
         self.accumulate_float32: bool = precision == "bfloat16_matmul"
+        self._model_dir = model_dir
         self.weights: dict[str, Array] = {}
         for shard in SHARDS:
-            loaded = cast("dict[str, Array]", mx.load(str(model_dir / "mlx" / shard)))
-            for name, value in loaded.items():
-                if value.dtype != mx.float32:
-                    raise InvalidInputError(f"Native cache must store FP32 tensors: {name}")
-                # Every learned weight is a widened BF16 value, so BF16 storage is
-                # lossless; FP32 arithmetic widens it again (see bf16_gemv).
-                loaded[name] = value.astype(mx.bfloat16)
-            # Materialize per shard so the FP32 tensors are never all held at once.
-            mx.eval(*loaded.values())
-            self.weights.update(loaded)
+            self.weights.update(self._read_shard(shard))
         self.delta = gated_delta
         self.eos_ids: tuple[int, ...] = tuple(
             json.loads((model_dir / "generation_config.json").read_text())["eos_token_id"]
         )
-        # Primus uses 12 frequencies on each of three axes, interleaved pairs.
-        coords = np.indices((24, 24, 24), dtype=np.float32).reshape(3, -1).T
-        inv = 1 / np.power(np.float32(10000), np.arange(12, dtype=np.float32) / 12)
-        phase = (coords[..., None] * inv).reshape(13824, 36).repeat(2, axis=-1)
-        # Primus builds FP32 rotary constants even with BF16 learned weights.
-        self.vision_sin: Array = mx.array(np.sin(phase))
-        self.vision_cos: Array = mx.array(np.cos(phase))
-        if self.precision == "source_bfloat16":
-            self.vision_sin, self.vision_cos = source_arithmetic.vision_constants()
+        self.vision_sin: Array
+        self.vision_cos: Array
+        self.vision_sin, self.vision_cos = self._vision_constants()
         # The source constructs this non-learned buffer on the host before transfer.
         # Metal pow differs by one ULP at six frequencies, magnified by positions.
         self.text_inv_freq: Array = mx.array(
@@ -294,8 +280,8 @@ class NativeModel:
     def release_vision(self) -> None:
         """Release this model's visual weights/constants after its embeddings are evaluated.
 
-        The decoder remains reusable. Further image encoding is rejected; callers
-        that need arbitrary images can keep the default, fully resident model.
+        The decoder remains reusable. Further image encoding is rejected until
+        :meth:`restore_vision` reloads them.
         Shared source-arithmetic lookup tables remain owned by their bounded cache.
         """
         if not self._vision_available:
@@ -305,6 +291,42 @@ class NativeModel:
                 del self.weights[name]
         del self.vision_sin, self.vision_cos
         self._vision_available = False
+
+    def restore_vision(self) -> None:
+        """Reload the visual weights and constants that :meth:`release_vision` dropped.
+
+        Reads only the vision shard (0.59 GB FP32, kept as 0.29 GB BF16); the
+        decoder weights are left as they are. Does nothing while they are loaded.
+        """
+        if self._vision_available:
+            return
+        self.weights.update(self._read_shard(VISION_SHARD))
+        self.vision_sin, self.vision_cos = self._vision_constants()
+        self._vision_available = True
+
+    def _read_shard(self, shard: str) -> dict[str, Array]:
+        """Read one FP32 shard of the bundle and return its tensors evaluated as BF16."""
+        loaded = cast("dict[str, Array]", mx.load(str(self._model_dir / "mlx" / shard)))
+        for name, value in loaded.items():
+            if value.dtype != mx.float32:
+                raise InvalidInputError(f"Native cache must store FP32 tensors: {name}")
+            # Every learned weight is a widened BF16 value, so BF16 storage is
+            # lossless; FP32 arithmetic widens it again (see bf16_gemv).
+            loaded[name] = value.astype(mx.bfloat16)
+        # Materialize per shard so the FP32 tensors are never all held at once.
+        mx.eval(*loaded.values())
+        return loaded
+
+    def _vision_constants(self) -> tuple[Array, Array]:
+        """Return the vision rotary ``(sin, cos)`` for this profile, each ``(13824, 72)`` FP32."""
+        if self.precision == "source_bfloat16":
+            return source_arithmetic.vision_constants()
+        # Primus uses 12 frequencies on each of three axes, interleaved pairs, and
+        # builds FP32 rotary constants even with BF16 learned weights.
+        coords = np.indices((24, 24, 24), dtype=np.float32).reshape(3, -1).T
+        inv = 1 / np.power(np.float32(10000), np.arange(12, dtype=np.float32) / 12)
+        phase = (coords[..., None] * inv).reshape(13824, 36).repeat(2, axis=-1)
+        return mx.array(np.sin(phase)), mx.array(np.cos(phase))
 
     def _ffn_residual(
         self, x: Array, h: Array, rows: int, project: Callable[[Array], Array], *,
@@ -529,7 +551,7 @@ class NativeModel:
             InvalidInputError: Visual weights were released, or ``pixels`` has another shape.
         """
         if not self._vision_available:
-            raise InvalidInputError("Visual weights were released; load a new model to encode a CT")
+            raise InvalidInputError("Visual weights were released; restore them to encode a CT")
         if pixels.shape != (1, 1, 192, 192, 192):
             raise InvalidInputError("NV-Reason-CT vision expects a single 192-cubed CZYX CT")
         prefix = "model.vision3d.sub_vision"

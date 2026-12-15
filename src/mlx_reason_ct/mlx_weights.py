@@ -12,8 +12,10 @@ from mlx_reason_ct.errors import InvalidInputError
 REVISION = "386b93e034983f6c1fc841a43833a1b6a0cd9c13"
 ENGINE = "nv_reason_ct_mlx.fp32.v1"
 MANIFEST = "mlx/manifest.json"
+#: The only shard holding ``model.vision3d.*`` tensors.
+VISION_SHARD = "vision.safetensors"
 SHARDS = (
-    "vision.safetensors",
+    VISION_SHARD,
     "embedding.safetensors",
     "norm.safetensors",
     *(f"layer_{i:02d}.safetensors" for i in range(32)),

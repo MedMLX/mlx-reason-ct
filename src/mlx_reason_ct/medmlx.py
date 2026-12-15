@@ -1,4 +1,4 @@
-"""NV-Reason-CT's MedMLX operation, its per-CT session and the declaration."""
+"""NV-Reason-CT's MedMLX operation, its loaded session and the declaration."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ MODEL: ModelDeclaration = {
     "label": "NV-Reason-CT",
     "task": "report-generation",
     "run": "mlx_reason_ct.medmlx:run",
+    "cohort": "mlx_reason_ct.medmlx:load_model",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "summary": "CT reporting and question answering with NV-Reason-CT on Metal; BF16 weights.",
     # Measured MLX peaks: 11.26 GB for fast-bf16 chest report (12.46 GB for
@@ -194,34 +195,34 @@ def run(
 
 def load_model(
     *,
-    image_path: PathLike,
     weights_path: PathLike | None = None,
-    anatomy_region: Region = "chest",
     precision: Precision = "fast-bf16",
     cache_chunk_size: int = 256,
     prefill_reuse: PrefillReuse = "exact",
 ) -> CTSession:
-    """Load NV-Reason-CT for several reports or questions about one CT.
+    """Load NV-Reason-CT once for several reports or questions, about one CT or many.
 
-    The CT is encoded once and the visual weights are then released, which keeps
-    the peak at the one-shot level, so a session serves the one CT it was loaded
-    for. ``image_path``, ``weights_path``, ``anatomy_region`` and ``precision`` mean
-    what they mean in :func:`run`; the returned session's
-    ``run`` takes the remaining options. ``cache_chunk_size`` grows the
-    KV cache in multiples of 256 tokens (0 concatenates).
+    ``weights_path`` and ``precision`` mean what they mean in :func:`run`. The
+    returned session's ``run`` takes the other options of :func:`run`, the CT
+    included. The model loads on the first call, and each CT is encoded on its first
+    call and kept for the calls about it that follow. Its visual weights are then
+    released; a call about another CT reloads only those (0.59 GB of the 17 GB
+    bundle), so every CT runs at the one-shot peak memory. ``cache_chunk_size``
+    grows the KV cache in multiples of 256 tokens (0 concatenates).
 
-    After its first call, a ``fast-bf16`` session decodes only the end of each
-    prompt and reuses the state of the tokens before it. ``prefill_reuse="exact"``
-    (default) decodes the last 256 to 511 CT tokens again with the question and
-    reproduces the logits of a whole prefill; ``"fast"`` decodes a few dozen tokens
-    with the question, and its logits differ at rounding level: suited to
-    constrained choices and tool calls, while the wording of a long free-text
-    answer can diverge. The ``source-bf16`` profile always prefills the whole prompt.
-    Close the session, or use it as a context manager, to release the model.
+    After its first call about a CT, a ``fast-bf16`` session decodes only the end
+    of each prompt about that CT and reuses the state of the tokens before it.
+    ``prefill_reuse="exact"`` (default) decodes the last 256 to 511 CT tokens again
+    with the question and reproduces the logits of a whole prefill; ``"fast"``
+    decodes a few dozen tokens with the question, and its logits differ at rounding
+    level: suited to constrained choices and tool calls, while the wording of a long
+    free-text answer can diverge. The ``source-bf16`` profile always prefills the
+    whole prompt. Close the session, or use it as a context manager, to release the
+    model.
     """
     from mlx_reason_ct.api import CTSession
 
     return CTSession(
-        image_path=image_path, weights_path=weights_path, anatomy_region=anatomy_region,
-        precision=precision, cache_chunk_size=cache_chunk_size, prefill_reuse=prefill_reuse,
+        weights_path=weights_path, precision=precision, cache_chunk_size=cache_chunk_size,
+        prefill_reuse=prefill_reuse,
     )

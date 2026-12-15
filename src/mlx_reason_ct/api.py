@@ -697,65 +697,78 @@ def report_result(output_dir: Path, record: dict[str, object]) -> dict[str, obje
 
 
 @dataclass
-class _PreparedCT:
-    processor: Processor
-    model: NativeModel
+class _EncodedCT:
+    """One CT's crop and projected embeddings, with the file state they were read from."""
+
+    source: Path
+    anatomy_region: str | None
+    stamp: tuple[int, int, int, int, int]
     crop: CTCrop
     embeddings: Array
-    weights_revision: str | None
+
+
+def _source_stamp(source: Path) -> tuple[int, int, int, int, int]:
+    """Return source identity and filesystem change metadata for cache admission."""
+    stat = source.stat()
+    # Writers can preserve size and restore mtime; ctime still changes on
+    # the target filesystem when the source data is rewritten.
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 class CTSession:
-    """One CT encoded once, with the model kept loaded, for several reports or questions.
+    """NV-Reason-CT loaded once for reports and questions about one CT or many.
 
-    The model loads and encodes the CT on the first call; its visual weights are
-    then released, so a session serves one CT. :meth:`run` takes the
-    one-shot ``run`` options that do not change the encoding; pass
-    earlier turns explicitly as ``history`` or ``tool_history``. Calls are
-    serialized per session. A changed CT file is rejected. Closing releases the
-    model and embeddings without changing process-wide MLX caches.
+    Each :meth:`run` names its CT. The model loads on the first call. A CT is
+    encoded on its first call and kept for later calls with the same file and
+    ``anatomy_region``, and the visual weights are released after each encoding.
+    A call with another CT or region, or after the file was rewritten, drops the
+    kept CT and its decoder state, reloads only the visual weights (the 0.59 GB
+    vision shard of the 17 GB bundle) and encodes the new CT, so every CT runs at
+    the one-shot peak memory. :meth:`run` takes the one-shot ``run`` options
+    other than the weights and precision; pass earlier turns explicitly as
+    ``history`` or ``tool_history``. Calls are serialized per session. Closing
+    releases the model and the kept CT without changing process-wide MLX caches.
 
     ``cache_chunk_size`` grows KV storage in multiples of 256 tokens; zero selects
     the original concatenating cache.
 
     With the ``fast-bf16`` profile the session keeps the decoder state of the
-    prompt tokens that every question shares (a tool block and most of the CT),
-    0.7 to 1.0 GB, so each call after the first decodes only the rest of its prompt.
-    ``prefill_reuse="exact"`` keeps the state at a 256-token boundary and decodes
-    the last 256 to 511 CT tokens again with the question, which reproduces
-    the logits of a whole prefill. ``"fast"`` keeps it at the last 64-token boundary
-    and decodes only a few dozen tokens with the question; those few rows take
-    other Metal matmul kernels, so logits differ at rounding level. That changed no
-    constrained choice in the measured CTs, but the wording of a long free-text
-    answer can diverge, including the session's first. See ``PromptPrefix``.
-    Changing ``tools`` between calls changes the shared tokens and rebuilds the
-    state. The ``source-bf16`` profile always prefills the whole prompt.
+    prompt tokens that every question about the kept CT shares (a tool block and
+    most of the CT), 0.7 to 1.0 GB, so each later call about that CT decodes only
+    the rest of its prompt. ``prefill_reuse="exact"`` keeps the state at a 256-token
+    boundary and decodes the last 256 to 511 CT tokens again with the question,
+    which reproduces the logits of a whole prefill. ``"fast"`` keeps it at the last
+    64-token boundary and decodes only a few dozen tokens with the question; those
+    few rows take other Metal matmul kernels, so logits differ at rounding level.
+    That changed no constrained choice in the measured CTs, but the wording of a
+    long free-text answer can diverge, including the first answer about each CT.
+    See ``PromptPrefix``. Changing ``tools`` between calls changes the shared tokens
+    and rebuilds the state. The ``source-bf16`` profile always prefills the whole
+    prompt.
     """
 
     def __init__(
         self,
         *,
-        image_path: PathLike,
         weights_path: PathLike | None = None,
-        anatomy_region: str | None = "chest",
         precision: str = "fast-bf16",
         cache_chunk_size: int = 256,
         prefill_reuse: str = "exact",
     ) -> None:
-        """Check the CT and options, then resolve (downloading if omitted) the weights."""
-        self._source = ct_file(image_path)
-        validate_generation_options(None, anatomy_region, False, 512, False, precision, None)
+        """Check the options, then resolve (downloading if omitted) the weights."""
+        validate_generation_options(None, None, False, 512, False, precision, None)
         cache_capacity(0, cache_chunk_size)
         if prefill_reuse not in ("exact", "fast"):
             raise InvalidInputError('prefill_reuse must be "exact" or "fast"')
         if prefill_reuse == "fast" and precision != "fast-bf16":
             raise InvalidInputError('prefill_reuse="fast" requires precision="fast-bf16"')
         self._model_dir = model_folder("mlx-reason-ct", weights_path)
-        self._anatomy_region = anatomy_region
         self._precision = precision
         self._chunk_size = cache_chunk_size
-        self._prepared: _PreparedCT | None = None
-        self._stamp: tuple[int, int, int, int, int] | None = None
+        self._processor: Processor | None = None
+        self._model: NativeModel | None = None
+        self._weights_revision: str | None = None
+        self._ct: _EncodedCT | None = None
         # The source profile's emulated kernels partition by the whole prompt's row
         # count, so a split prefill was only established for fast-bf16.
         self._prefix = (
@@ -764,46 +777,60 @@ class CTSession:
         self._closed = False
         self._lock = Lock()
 
-    def _source_stamp(self) -> tuple[int, int, int, int, int]:
-        """Return source identity and filesystem change metadata for cache admission."""
-        stat = self._source.stat()
-        # Writers can preserve size and restore mtime; ctime still changes on
-        # the target filesystem when the source data is rewritten.
-        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    def _encode(
+        self, source: Path, anatomy_region: str | None
+    ) -> tuple[Processor, NativeModel, _EncodedCT]:
+        """Return the processor, model and ``source`` encoded for ``anatomy_region``.
 
-    def _prepare(self) -> _PreparedCT:
-        stamp = self._source_stamp()
-        if self._stamp is not None and stamp != self._stamp:
-            raise InvalidInputError("CT file changed; load the model for it again")
-        if self._prepared is None:
-            processor = _load_assets(self._model_dir)
-            pixels, crop = processor.image(self._source, self._anatomy_region)
-            mx = import_mlx()
-            model = _load_model(self._model_dir, precision=PRECISION_PROFILES[self._precision])
-            features, embeddings = model.vision(mx.array(pixels))
-            mx.eval(embeddings)
-            if not bool(mx.all(mx.isfinite(embeddings)).item()):
-                raise ModelExecutionError("NV-Reason-CT produced nonfinite image embeddings")
-            del features
-            model.release_vision()
-            mx.clear_cache()
-            if stamp != self._source_stamp():
-                raise InvalidInputError("CT file changed during encoding; load the model again")
-            self._prepared = _PreparedCT(
-                processor,
-                model,
-                crop,
-                embeddings,
-                weights_revision(self._model_dir),
-            )
-            self._stamp = stamp
-        return self._prepared
+        The kept CT is returned when file, region and file state match; otherwise
+        the CT is encoded, loading the model on first use.
+        """
+        stamp = _source_stamp(source)
+        kept = self._ct
+        if (
+            self._processor is not None
+            and self._model is not None
+            and kept is not None
+            and (kept.source, kept.anatomy_region, kept.stamp) == (source, anatomy_region, stamp)
+        ):
+            return self._processor, self._model, kept
+        # Drop the kept CT first. Its prefill snapshot matches prompt tokens only,
+        # and every CT has the same placeholder tokens, so it must not serve another
+        # CT; freeing it and the embeddings also keeps this encoding at the
+        # one-shot peak, where only the model is resident.
+        self._ct = kept = None
+        if self._prefix is not None:
+            self._prefix.clear()
+        mx = import_mlx()
+        mx.clear_cache()
+        if self._processor is None:
+            self._processor = _load_assets(self._model_dir)
+            self._weights_revision = weights_revision(self._model_dir)
+        pixels, crop = self._processor.image(source, anatomy_region)
+        if self._model is None:
+            profile = PRECISION_PROFILES[self._precision]
+            self._model = _load_model(self._model_dir, precision=profile)
+        else:
+            self._model.restore_vision()
+        features, embeddings = self._model.vision(mx.array(pixels))
+        mx.eval(embeddings)
+        if not bool(mx.all(mx.isfinite(embeddings)).item()):
+            raise ModelExecutionError("NV-Reason-CT produced nonfinite image embeddings")
+        del features
+        self._model.release_vision()
+        mx.clear_cache()
+        if stamp != _source_stamp(source):
+            raise InvalidInputError("CT file changed during encoding; run it again")
+        self._ct = _EncodedCT(source, anatomy_region, stamp, crop, embeddings)
+        return self._processor, self._model, self._ct
 
     def run(
         self,
         *,
+        image_path: PathLike,
         output_dir: PathLike,
         prompt: str | None = None,
+        anatomy_region: str | None = "chest",
         enable_thinking: bool = False,
         max_new_tokens: int = 1024,
         history: Sequence[tuple[str, str]] | None = None,
@@ -814,7 +841,10 @@ class CTSession:
         overwrite: bool = False,
         on_text: Callable[[str], None] | None = None,
     ) -> dict[str, object]:
-        """Write one report or answer for the session's CT; see ``run``.
+        """Write one report or answer about ``image_path``; see ``run``.
+
+        ``image_path`` and ``anatomy_region`` mean what they mean in ``run``. Calls
+        about the kept CT and region reuse its encoding; another CT is encoded first.
 
         ``on_text`` receives the response as it is generated: each call passes the
         next piece of decoded text, and the pieces concatenate to the model's raw
@@ -830,9 +860,10 @@ class CTSession:
         with self._lock:
             if self._closed:
                 raise RuntimeError("NV-Reason-CT session is closed")
+            source = ct_file(image_path)
             question, resolved_history, choices = validate_generation_options(
                 prompt,
-                self._anatomy_region,
+                anatomy_region,
                 enable_thinking,
                 max_new_tokens,
                 overwrite,
@@ -851,13 +882,13 @@ class CTSession:
                 started = perf_counter()
                 mx.reset_peak_memory()
                 with _bounded_cache_limit(mx):
-                    prepared = self._prepare()
+                    processor, model, ct = self._encode(source, anatomy_region)
                     constraint = None
                     if choices is not None:
                         from mlx_reason_ct.constrained import ChoiceConstraint
 
                         constraint = ChoiceConstraint(self._model_dir / "tokenizer.json", choices)
-                    inputs = prepared.processor.prompt(
+                    inputs = processor.prompt(
                         question,
                         enable_thinking,
                         resolved_history,
@@ -865,9 +896,9 @@ class CTSession:
                         tool_history=tool_history,
                     )
                     tokens, metrics = generate(
-                        prepared.model,
+                        model,
                         inputs,
-                        prepared.embeddings,
+                        ct.embeddings,
                         max_new_tokens=max_new_tokens,
                         prefix=self._prefix,
                         cache_chunk_size=self._chunk_size,
@@ -875,39 +906,37 @@ class CTSession:
                         on_token=(
                             None
                             if on_text is None
-                            else text_stream(prepared.processor.decode, on_text)
+                            else text_stream(processor.decode, on_text)
                         ),
                     )
                 peak_mlx_memory_bytes = int(mx.get_peak_memory())
-            if self._stamp != self._source_stamp():
-                raise InvalidInputError(
-                    "CT file changed during generation; load the model for it again"
-                )
+            if ct.stamp != _source_stamp(source):
+                raise InvalidInputError("CT file changed during generation; run it again")
             record = _finish_report(
-                self._source,
+                source,
                 directory,
                 files,
-                prepared.processor,
-                prepared.model,
-                prepared.crop,
+                processor,
+                model,
+                ct.crop,
                 tokens,
                 metrics,
                 peak_mlx_memory_bytes=peak_mlx_memory_bytes,
                 started=started,
                 precision=self._precision,
-                anatomy_region=self._anatomy_region,
+                anatomy_region=anatomy_region,
                 prior_turns=len(resolved_history) + len(tool_history or ()) // 2,
                 overwrite=overwrite,
-                checkpoint_revision=prepared.weights_revision,
+                checkpoint_revision=self._weights_revision,
                 literal_response=constraint is not None,
                 tools=tools or (),
             )
             return report_result(directory, record)
 
     def close(self) -> None:
-        """Release the model and CT embeddings; later calls raise ``RuntimeError``."""
+        """Release the model and the kept CT; later calls raise ``RuntimeError``."""
         with self._lock:
-            self._prepared = None
+            self._processor = self._model = self._ct = None
             self._prefix = None
             self._closed = True
 

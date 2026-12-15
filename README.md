@@ -90,7 +90,7 @@ folder; it takes:
 | `--overwrite` | Replaces existing outputs |
 
 `chat` takes `--anatomy-region`, `--enable-thinking`, `--max-new-tokens`, `--precision`,
-`--overwrite` and `--prefill-reuse` (see [Several questions about one CT](#several-questions-about-one-ct)).
+`--overwrite` and `--prefill-reuse` (see [Several questions or several CTs](#several-questions-or-several-cts)).
 
 ### Inputs and outputs
 
@@ -141,34 +141,40 @@ Both profiles use NVIDIA's BF16 weights unchanged. The published bundle stores t
 FP32 without retraining.
 Decoding is greedy.
 
-### Several questions about one CT
+### Several questions or several CTs
 
 ```python
 from mlx_reason_ct import load_model
 
-with load_model(image_path="ct.nii.gz", anatomy_region="abdomen") as session:
-    first = session.run(output_dir="out/first")
+ct = {"image_path": "ct.nii.gz", "anatomy_region": "abdomen"}
+with load_model() as session:
+    first = session.run(**ct, output_dir="out/first")
     question = "Describe the liver findings."
     followup = session.run(
+        **ct,
         output_dir="out/followup",
         prompt=question,
         history=[("Write a structured abdominal CT report.", first["details"]["report"])],
     )
+    for case in ["case1", "case2"]:
+        session.run(image_path=f"{case}.nii.gz", output_dir=f"out/{case}")
 ```
 
-`load_model` loads the model and encodes the CT on the first call, then releases the
-visual weights, so a session serves one CT at the one-shot peak memory. Its
-`run` takes the per-call options (`prompt`, `history`, `tools`, `tool_choice`,
-`tool_history`, `response_choices`, `enable_thinking`, `max_new_tokens`, `overwrite`);
-`history` is a sequence of already-answered `(question, answer)` pairs, oldest first.
+`load_model` takes `weights_path`, `precision`, `cache_chunk_size` and `prefill_reuse`;
+each `session.run` takes the other arguments of `run`, the CT included. The model loads on
+the first call. Each CT is encoded on its first call and kept for the calls about it that
+follow; a call about another CT reloads only the visual weights (0.59 GB of the 17 GB
+bundle), so every CT runs at the one-shot peak memory. `history` is a sequence of
+already-answered `(question, answer)` pairs, oldest first.
 
-- A changed CT file is rejected; a new CT, model or precision needs a new session.
+- A rewritten CT file is encoded again; another model or precision needs a new session.
 - `on_text=callback` on a session's `run` streams the response: the callback receives each
   new piece of text as it is generated. The pieces are the raw response, before the
   cleanup that gives `details["report"]`, so with thinking enabled they include the
   reasoning and `</think>`.
-- After its first call, a session decodes only the end of each prompt and reuses the
-  decoder state of the CT tokens before it, so later questions return much sooner.
+- After its first call about a CT, a session decodes only the end of each prompt about it
+  and reuses the decoder state of the CT tokens before it, so later questions return much
+  sooner.
   `prefill_reuse="exact"` (the default) reproduces the logits of a whole prefill.
   `prefill_reuse="fast"` decodes less again, with logits that differ at rounding level:
   use it for yes/no questions and tool calls, where it changed no answer in testing,
@@ -183,6 +189,7 @@ model still chooses with its own logits, and the result reports how it weighed t
 
 ```python
 answer = session.run(
+    **ct,
     output_dir="out/effusion",
     prompt="Is a pleural effusion present in this CT? Answer only Yes or No.",
     response_choices=["Yes", "No"],
@@ -227,15 +234,17 @@ tools = [
     },
 ]
 question = "What is the volume of the liver?"
+ct = {"image_path": "ct.nii.gz", "anatomy_region": "abdomen"}
 
-with load_model(image_path="ct.nii.gz", anatomy_region="abdomen") as session:
+with load_model() as session:
     request = session.run(
-        output_dir="out/request", prompt=question, tools=tools, tool_choice="required"
+        **ct, output_dir="out/request", prompt=question, tools=tools, tool_choice="required"
     )
     call = request["details"]["tool_calls"][0]
     # {"name": "segment_organ", "arguments": {"organ": "liver"}}
     result = my_tools[call["name"]](**call["arguments"])  # your code runs the tool
     answer = session.run(
+        **ct,
         output_dir="out/answer",
         prompt=question,
         tools=tools,

@@ -25,7 +25,9 @@ def cache_capacity(required: int, chunk_size: int) -> int:
 class PromptPrefix:
     """Evaluated prefill of the prompt tokens that precede a session's questions.
 
-    One fixed-CT session owns it. Every prompt of a session starts with the same
+    One session owns it for the CT it keeps, and clears it before encoding another:
+    the match below compares tokens and positions only, which are the same for
+    every CT. Every prompt about one CT starts with the same
     tokens up to the end of the CT (a tool block, if any, precedes the CT), so the
     decoder state at a boundary inside them serves each later prompt, which then
     decodes only the tokens after the boundary. Recurrent state cannot be cropped
