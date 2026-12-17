@@ -309,7 +309,7 @@ print(answer["details"]["report"])  # "The liver volume is 1452.9 ml."
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-reason-ct` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[generate,mcp]"
+uv tool install --python 3.13 "medmlx[all,mcp]"
 medmlx describe mlx-reason-ct
 ```
 
