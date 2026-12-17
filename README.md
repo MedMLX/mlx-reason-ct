@@ -148,8 +148,9 @@ Decoding is greedy.
 `run` and `load_model` take `quantize` and `kv_cache_dtype` (`--quantize` and
 `--kv-cache-dtype` on the command line); both require `precision="fast-bf16"` and are off by
 default. Quantization stores the language decoder's linear weights as MLX affine
-integers in groups of 64. The vision encoder, embeddings, norms and recurrent decay gates
-keep their precision.
+integers in groups of 64. `8bit` also stores the tied token embeddings this way. The
+vision encoder, norms and recurrent decay gates keep their precision, as do the
+embeddings under `4bit`.
 
 | Option | Values | Effect |
 | --- | --- | --- |
@@ -158,11 +159,12 @@ keep their precision.
 
 | `quantize` | Peak MLX memory | Greedy tokens against `none` | Largest first-step logit difference |
 | --- | ---: | --- | ---: |
-| `none` | 11.26 GB | Reference | 0 |
-| `8bit` | 7.51 GB | Same 32 | 0.51 |
-| `4bit` | 5.73 GB | Same 32 | 3.55 |
+| `none` | 11.13 GB | Reference | 0 |
+| `8bit` | 7.00 GB | Same 433 | 0.51 |
+| `4bit` | 5.81 GB | Same 35 | 3.55 |
 
-Measured on an abdominal CT (HCC_063) over the first 32 greedy tokens.
+Measured on an abdominal CT (HCC_063) over the full greedy report. The token column
+counts the leading tokens that match the 433-token `none` report.
 
 ### Several questions or several CTs
 
