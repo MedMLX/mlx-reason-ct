@@ -1,24 +1,33 @@
 # Technical notes
 
+These notes cover what the precision, session and constrained-answer options
+change, with the measurements behind each. The
+[README](https://github.com/MedMLX/mlx-reason-ct/blob/main/README.md) covers usage.
+
+| Section | Takeaway |
+| :--- | :--- |
+| [Precision profiles](#precision-profiles) | `fast-bf16` is the default; `source-bf16` reproduces NVIDIA's boundaries and is much slower |
+| [Measurements](#measurements) | Chest report: 13.0 s and 11.26 GB peak on an M5 Max |
+| [Sessions](#sessions) | Follow-up questions drop from 1.99 s to 0.34 s (M5 Max) |
+| [Constrained answers](#constrained-answers) | `response_choices` and `tool_choice` decode 0–17 tokens per answer |
+| [Answers against ground truth](#answers-against-ground-truth) | Tool selection depends on declaration order and wording |
+
 ## Precision profiles
 
-NV-Reason-CT is a BF16 model. Both profiles hold NVIDIA's BF16 weights exactly;
-the published bundle stores them as FP32 only because it was converted that way.
+NV-Reason-CT is a BF16 model. Both profiles hold NVIDIA's BF16 weights exactly. The published bundle stores them as FP32 only because it was converted that way.
 
 | Profile | CT encoding and prompt | Generated tokens |
 | :--- | :--- | :--- |
 | `fast-bf16` (default) | BF16 matmuls with FP32 accumulation, product rounded to BF16 | FP32 arithmetic on BF16 weights (`bf16_gemv`), with FP32 norms, recurrence, attention and active decoder caches |
 | `source-bf16` | NVIDIA's BF16 casts and cache boundaries, reproduced by custom Metal kernels | Same source BF16 boundaries |
 
-Version 0.6.0 removed the `float32` and `bfloat16_fp32` profiles. They read the
-same BF16 weights; FP32 matmuls on the CT and prompt took about twice as long
-and produced the same report on the measured CT.
+The `float32` and `bfloat16_fp32` profiles were removed in 0.6.0. They read the same BF16 weights, and FP32 matmuls on the CT and prompt took about twice as long and produced the same report on the measured CT.
 
 ## Measurements
 
-Apple M5 Max (128 GB), MLX 0.32.5 (the `float32` column: 0.4.x on MLX 0.32.4), LUNA16 chest CT
-`1.3.6.1.4.1.14519.5.2.1.6279.6001.105756658031515062000744821260`, default
-structured chest report (13,844 prompt tokens), greedy decoding.
+`fast-bf16` cuts the warm prefill from 11.89 s to 6.55 s and the full report from 17.9 s to 13.0 s against the removed `float32` profile, with a lower peak.
+
+Setup: Apple M5 Max (128 GB), MLX 0.32.5 (the `float32` column: 0.4.x on MLX 0.32.4), LUNA16 chest CT `1.3.6.1.4.1.14519.5.2.1.6279.6001.105756658031515062000744821260`, default structured chest report (13,844 prompt tokens), greedy decoding.
 
 | Measurement | `float32` (0.4.x) | `fast-bf16` |
 | :--- | ---: | ---: |
@@ -26,7 +35,16 @@ structured chest report (13,844 prompt tokens), greedy decoding.
 | Full report, `elapsed_s` (load, encode, prefill, 208 tokens), median of 12 runs | 17.9 s | 13.0 s |
 | Peak MLX memory | 12.13 GB | 11.26 GB |
 
-- In six alternating fresh-process rounds (plus one warm-up round) against `e1023a4` on the reference LUNA16 chest CT, staging prefill projections, slicing linear-attention depthwise convolutions by channel group, compiling elementwise activations, and capping the MLX buffer cache at 2 GiB cut peak MLX memory from 12.19 to 11.26 GB (paired ratio 0.924–0.924, 96.9% interval) and peak process footprint from 22.13 to 13.76 GB (ratio 0.621–0.622), with bit-identical prefill logits (`max_diff = 0.0`), decoder cache, and 208-token report; `elapsed_s` moved from 12.99 to 13.33 s (ratio 1.002–1.050, inconclusive) and wall time from 14.15 to 14.41 s (ratio 0.997–1.041, inconclusive).
+Memory reduction against `e1023a4` (six alternating fresh-process rounds plus one warm-up round, reference LUNA16 chest CT). The changes were staging prefill projections, slicing linear-attention depthwise convolutions by channel group, compiling elementwise activations, and capping the MLX buffer cache at 2 GiB. Prefill logits (`max_diff = 0.0`), decoder cache and the 208-token report are bit-identical.
+
+| Measure | Before | After | Paired ratio (96.9% interval) |
+| :--- | ---: | ---: | :--- |
+| Peak MLX memory | 12.19 GB | 11.26 GB | 0.924–0.924 |
+| Peak process footprint | 22.13 GB | 13.76 GB | 0.621–0.622 |
+| `elapsed_s` | 12.99 s | 13.33 s | 1.002–1.050, inconclusive |
+| Wall time | 14.15 s | 14.41 s | 0.997–1.041, inconclusive |
+
+Other results:
 
 - The two profiles generated the same 208 tokens and the same `report.txt`.
 - An abdominal report (`anatomy_region="abdomen"`, whole-body CT, 321 tokens)
@@ -58,23 +76,16 @@ to reproduce the full prompt's rounding. The decoder discards the padding
 before attention. The snapshot stores the original BF16 values of the unbiased
 value projection and widens them to FP32 on reuse. Keys stay in FP32.
 
-On the reference CT, the exact session now reuses 13,568 tokens in place of
-10,240. The snapshot shrank from 724 to 720 MB. Each fresh process loaded
-the model, generated a three-token answer and repeated a five-token
-follow-up three times. The table gives median wall times on MLX 0.32.5.
+On the reference CT, the exact session reuses 13,568 tokens (10,240 before), and the snapshot shrank from 724 to 720 MB. Each fresh process loaded the model, generated a three-token answer and repeated a five-token follow-up three times. Median wall times on MLX 0.32.5, before → after:
 
 | Chip | Alternating pairs | First call | Follow-up | Peak MLX memory on follow-ups |
 | :--- | ---: | ---: | ---: | ---: |
 | M5 Max | 8 | 8.40 → 8.76 s | 1.99 → 0.34 s | 10.84 → 10.42 GB |
 | M1 Max | 6 | 25.41 → 25.21 s | 6.91 → 0.97 s | 10.78 → 10.43 GB |
 
-The M5 Max first call took 4.2% longer at the median. The 99% time ratio
-interval of 1.013–1.082 includes changes below 2%. First-call peak MLX memory
-rose from 10.94 GB on the M5 Max and 10.88 GB on the M1 Max to 11.13 GB on
-both. On each chip, logits, decoder cache, tokens and text matched full
-recomputation for four distinct questions. The reference chest report also
-matched each chip's original output, 208 tokens on the M5 Max and 226 on
-the M1 Max.
+- **First call:** on the M5 Max it took 4.2% longer at the median. The 99% time ratio interval of 1.013–1.082 includes changes below 2%.
+- **First-call peak MLX memory:** rose from 10.94 GB (M5 Max) and 10.88 GB (M1 Max) to 11.13 GB on both.
+- **Identity:** on each chip, logits, decoder cache, tokens and text matched full recomputation for four distinct questions. The reference chest report also matched each chip's original output, 208 tokens on the M5 Max and 226 on the M1 Max.
 
 ### Several CTs in one session
 
@@ -84,10 +95,7 @@ go: it is matched on prompt tokens alone, and every CT has the same placeholder
 tokens. The call then reloads the vision shard, the 378 `model.vision3d.*` tensors
 (0.59 GB FP32, held as BF16), encodes the new CT and releases the shard again.
 
-Two LUNA16 chest CTs, `nodule_01_25mm` and `nodule_03_20mm`, default chest report,
-`fast-bf16`, M5 Max, MLX 0.32.5. One-shot runs used a fresh process per CT; sessions
-ran both CTs in one process, in both orders, directly and through MedMLX's cohort
-worker.
+Setup: two LUNA16 chest CTs, `nodule_01_25mm` and `nodule_03_20mm`, default chest report, `fast-bf16`, M5 Max, MLX 0.32.5. One-shot runs used a fresh process per CT. Sessions ran both CTs in one process, in both orders, directly and through MedMLX's cohort worker.
 
 | Measurement | One-shot | Session |
 | :--- | ---: | ---: |
@@ -103,11 +111,9 @@ worker.
   251 tokens.
 - The session's peak is the first-call peak of the exact prefill split above.
 
-### Earlier session measurements
+### Exact and fast boundary measurements
 
-These results used the previous exact split, which repeated 2,561–4,608 CT
-tokens per question. The M5 Max ran MLX 0.32.5 for timings and 0.32.4 for
-the initial identity checks.
+These results used an exact split that repeated 2,561–4,608 CT tokens per question. The M5 Max ran MLX 0.32.5 for timings and 0.32.4 for the initial identity checks.
 
 - **Exact boundary.** On 15 prompts over two CTs (reports, yes/no questions,
   thinking, history, and tool blocks that start the CT 277–2,377 tokens into the
