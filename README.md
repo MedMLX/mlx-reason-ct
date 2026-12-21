@@ -16,7 +16,7 @@ Generate reports and answer questions about 3D chest and abdominal CT scans.
 
 <sub>Report generated for a [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/mlx-reason-ct/) · [Weights](https://huggingface.co/MedMLX/MLX-Reason-CT) · [Original model](https://huggingface.co/nvidia/NV-Reason-CT)
+[Model guide](https://medmlx.org/models/mlx-reason-ct/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/MLX-Reason-CT) · [Original model](https://huggingface.co/nvidia/NV-Reason-CT)
 
 </div>
 
