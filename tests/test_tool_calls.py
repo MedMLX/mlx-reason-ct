@@ -1,12 +1,11 @@
 """Tool requests reach the caller as checked calls, in the checkpoint's native syntax."""
 
 import json
-from pathlib import Path
 
 import pytest
 
 from mlx_reason_ct._payloads import JsonValue
-from mlx_reason_ct.response import save_response
+from mlx_reason_ct.response import prepare_response
 from mlx_reason_ct.tool_calls import ToolCallError, parse_tool_calls, tool_call_choices
 
 TOOLS: list[dict[str, JsonValue]] = [
@@ -38,9 +37,9 @@ TOOLS: list[dict[str, JsonValue]] = [
 LIVER = "<tool_call>\n<function=segment_organ>\n<parameter=organ>\nliver\n</parameter>\n"
 
 
-def response(tmp_path: Path, text: str) -> dict[str, object]:
-    save_response(tmp_path, text, {"terminated_by_eos": True}, tools=TOOLS)
-    record: dict[str, object] = json.loads((tmp_path / "model_response.json").read_text())
+def response(text: str) -> dict[str, object]:
+    _, content, _ = prepare_response(text, {"terminated_by_eos": True}, tools=TOOLS)
+    record: dict[str, object] = json.loads(content)
     return record
 
 
@@ -84,9 +83,9 @@ ANSWERS: list[tuple[str, list[dict[str, object]]]] = [
     ids=["prose", "no-arguments", "typed-arguments", "two-calls"],
 )
 def test_response_lists_the_requested_calls(
-    tmp_path: Path, text: str, calls: list[dict[str, object]]
+    text: str, calls: list[dict[str, object]]
 ) -> None:
-    record = response(tmp_path, text)
+    record = response(text)
     assert record["tool_calls"] == calls
     assert "tool_call_error" not in record
 
@@ -115,10 +114,8 @@ def test_response_lists_the_requested_calls(
         "repeated-parameter",
     ],
 )
-def test_unusable_tool_markup_is_reported_instead_of_returned_as_a_call(
-    tmp_path: Path, text: str
-) -> None:
-    record = response(tmp_path, text)
+def test_unusable_tool_markup_is_reported_instead_of_returned_as_a_call(text: str) -> None:
+    record = response(text)
     assert record["tool_calls"] == []
     assert isinstance(record["tool_call_error"], str)
     # The answer text stays available for the caller's own feedback to the model.

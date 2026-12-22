@@ -679,7 +679,7 @@ class NativeModel:
             self.weights.update(loaded)
             del loaded
             if self.quantize_bits is not None:
-                _, created = self._quantize_candidates(
+                created = self._quantize_candidates(
                     names, bits=self.quantize_bits, group_size=self.quantize_group_size
                 )
                 remaining = [self.weights[name] for name in names if name in self.weights]
@@ -829,13 +829,18 @@ class NativeModel:
 
     def _quantize_candidates(
         self, names: Iterable[str], *, bits: int, group_size: int
-    ) -> tuple[int, list[Array]]:
+    ) -> list[Array]:
+        """Replace eligible decoder weights in ``names`` and return the unevaluated arrays.
+
+        Linear weights move to ``quantized_layers`` and, at 8 bits, the tied
+        ``embed_tokens`` to ``quantized_embeddings``. Vision weights, norms, convolutions
+        and decay gates stay unquantized.
+        """
         if bits not in {4, 8}:
             raise InvalidInputError(f"Unsupported quantization bit width: {bits}")
         layers = self.quantized_layers
         embeddings = self.quantized_embeddings
         created: list[Array] = []
-        converted = 0
         for name in list(names):
             value = self.weights.get(name)
             if value is None:
@@ -855,30 +860,12 @@ class NativeModel:
                 continue
             del self.weights[name]
             created.extend(arrays)
-            converted += 1
-        if converted:
+        if created:
             self.quantize = "4bit" if bits == 4 else "8bit"
             self.quantize_bits = bits
             self.quantize_group_size = group_size
             self._compile_ready = None
-        return converted, created
-
-    def quantize_decoder_weights(
-        self, *, bits: int, group_size: int = QUANTIZE_GROUP_SIZE
-    ) -> int:
-        """Quantize eligible decoder linear weights, and at 8 bits ``embed_tokens``, in place.
-
-        Each converted linear weight moves into ``self.quantized_layers`` (and an 8-bit
-        tied ``embed_tokens.weight`` into ``self.quantized_embeddings``), dropping the BF16
-        tensor immediately and evaluating newly quantized buffers in one batch. Vision
-        weights, norms, convolutions and decay gates stay unquantized.
-        """
-        converted, created = self._quantize_candidates(
-            tuple(self.weights), bits=bits, group_size=group_size
-        )
-        if created:
-            mx.eval(*created)
-        return converted
+        return created
 
     def weight_nbytes(self) -> int:
         """Return total resident weight bytes across dense and quantized tensors."""

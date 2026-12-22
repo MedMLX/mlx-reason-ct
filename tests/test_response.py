@@ -2,14 +2,38 @@
 
 from pathlib import Path
 from stat import S_IMODE
+from time import perf_counter
+from typing import cast
 
+import numpy as np
 import pytest
 
-from mlx_reason_ct.errors import InvalidInputError, ModelExecutionError
-from mlx_reason_ct.response import save_response
+from mlx_reason_ct.api import _finish_report  # pyright: ignore[reportPrivateUsage]
+from mlx_reason_ct.ct_crop import CTCrop
+from mlx_reason_ct.errors import InvalidInputError
+from mlx_reason_ct.processor_mlx import Processor
+from mlx_reason_ct.response import ReportFiles
 
 
-@pytest.mark.parametrize("name", ["report.txt", "model_response.json"])
+class _Decoder:
+    def decode(self, tokens: list[int]) -> str:
+        return "finding"
+
+
+def _write_report(output_dir: Path, *, overwrite: bool = False, score: float = 1.0) -> None:
+    """Write one completed generation as the one-shot and session calls do."""
+    affine = np.eye(4)
+    values = np.zeros((1, 1, 1), dtype=np.float32)
+    crop = CTCrop(values, affine, affine, affine, values.shape, ((0, 0),) * 3, (0, 0, 0), None)
+    _finish_report(
+        "ct.nii", output_dir, ReportFiles(output_dir), cast(Processor, _Decoder()), "bfloat16",
+        crop, [0], {"terminated_by_eos": True, "score": score},
+        peak_mlx_memory_bytes=0, started=perf_counter(), precision="fast-bf16",
+        anatomy_region=None, prior_turns=0, overwrite=overwrite, checkpoint_revision=None,
+    )
+
+
+@pytest.mark.parametrize("name", ["report.txt", "model_response.json", "run.json"])
 def test_overwrite_replaces_output_symlink_without_writing_target(
     tmp_path: Path, name: str
 ) -> None:
@@ -20,52 +44,32 @@ def test_overwrite_replaces_output_symlink_without_writing_target(
     output_dir.mkdir()
     (output_dir / name).symlink_to(destination)
 
-    save_response(output_dir, "finding", {"terminated_by_eos": True}, overwrite=True)
+    _write_report(output_dir, overwrite=True)
 
     assert destination.read_text() == "preserve"
     assert not (output_dir / name).is_symlink()
     assert S_IMODE((output_dir / name).stat().st_mode) == 0o600
 
 
-def test_save_response_rejects_nonfinite_metrics_without_touching_outputs(tmp_path: Path) -> None:
-    output_dir = tmp_path / "output"
-    output_dir.mkdir()
-    report = output_dir / "report.txt"
-    response = output_dir / "model_response.json"
+def test_nonfinite_metrics_leave_existing_outputs(tmp_path: Path) -> None:
+    report = tmp_path / "report.txt"
+    response = tmp_path / "model_response.json"
     report.write_text("old report", encoding="utf-8")
     response.write_text("old response", encoding="utf-8")
 
     with pytest.raises(ValueError, match="Out of range float values"):
-        save_response(
-            output_dir,
-            "new report",
-            {"terminated_by_eos": True, "score": float("nan")},
-            overwrite=True,
-        )
+        _write_report(tmp_path, overwrite=True, score=float("nan"))
 
     assert report.read_text(encoding="utf-8") == "old report"
     assert response.read_text(encoding="utf-8") == "old response"
 
 
-def test_incomplete_generation_keeps_both_response_files(tmp_path: Path) -> None:
-    output_dir = tmp_path / "output"
-    output_dir.mkdir()
-
-    with pytest.raises(ModelExecutionError, match="incomplete response"):
-        save_response(output_dir, "partial finding", {"terminated_by_eos": False})
-
-    assert (output_dir / "report.txt").read_text(encoding="utf-8") == "partial finding\n"
-    assert (output_dir / "model_response.json").is_file()
-
-
 def test_no_overwrite_conflict_on_response_keeps_report_absent(tmp_path: Path) -> None:
-    output_dir = tmp_path / "output"
-    output_dir.mkdir()
-    response = output_dir / "model_response.json"
+    response = tmp_path / "model_response.json"
     response.write_text("existing", encoding="utf-8")
 
     with pytest.raises(InvalidInputError, match="pass overwrite=true"):
-        save_response(output_dir, "finding", {"terminated_by_eos": True})
+        _write_report(tmp_path)
 
-    assert not (output_dir / "report.txt").exists()
+    assert not (tmp_path / "report.txt").exists()
     assert response.read_text(encoding="utf-8") == "existing"

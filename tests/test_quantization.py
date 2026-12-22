@@ -19,6 +19,14 @@ from mlx_reason_ct.runtime import import_mlx
 mx = import_mlx()
 
 
+def _quantize(model: NativeModel, bits: int) -> None:
+    """Quantize a model's weights in place as loading a checkpoint does."""
+    created = model._quantize_candidates(  # pyright: ignore[reportPrivateUsage]
+        tuple(model.weights), bits=bits, group_size=model.quantize_group_size
+    )
+    mx.eval(*created)
+
+
 def _synthetic_decoder_model(
     *,
     quantize: QuantizeMode = "none",
@@ -82,9 +90,10 @@ def _synthetic_decoder_model(
     mx.eval(*model.weights.values())
     if quantize != "none":
         bits = 8 if quantize == "8bit" else 4
-        converted = model.quantize_decoder_weights(bits=bits)
+        _quantize(model, bits)
+        assert len(model.quantized_layers) == 13
         # The tied embedding is quantized only at 8 bits.
-        assert converted == (14 if bits == 8 else 13)
+        assert len(model.quantized_embeddings) == (1 if bits == 8 else 0)
     return model
 
 
@@ -312,7 +321,7 @@ def test_native_model_loads_and_quantizes_fp32_safetensors_shards(tmp_path: Path
             assert "model.language_model.embed_tokens.weight" in loaded.weights
             assert not loaded.quantized_embeddings
             with pytest.raises(InvalidInputError, match="Unsupported quantization bit width"):
-                loaded.quantize_decoder_weights(bits=3)
+                _quantize(loaded, 3)
         else:
             assert loaded.kv_cache_dtype == mx.bfloat16
             assert "model.language_model.layers.0.mlp.gate_proj" in loaded.quantized_layers
@@ -388,12 +397,12 @@ def _build_32_layer_quantized_model(*, bits: int, seed: int = 99) -> NativeModel
         for suffix, tensor in template.items():
             model.weights[f"model.language_model.layers.{idx}.{suffix}"] = tensor
     mx.eval(*model.weights.values())
-    # Pre-warm compile check as dense first so quantize_decoder_weights must invalidate it.
+    # Pre-warm compile check as dense first so quantizing must invalidate it.
     warm_cache = DecoderCache(kv_chunk_size=256)
     pos_warm = mx.zeros((3, 1, 1), dtype=mx.int64)
     dense_step = mx.array(rng.standard_normal((1, 1, 2560), dtype=np.float32) * 0.1)
     _, _ = model.decode(dense_step, pos_warm, warm_cache)
-    model.quantize_decoder_weights(bits=bits)
+    _quantize(model, bits)
     return model
 
 
