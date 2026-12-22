@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -15,14 +13,13 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.files import PathLike, input_file, publish
 from medmlx_core.outputs import artifact
-from medmlx_core.runtime import CACHE_LIMIT_VARIABLE
+from medmlx_core.runtime import bounded_cache_limit
 from medmlx_core.weights import model_folder, weights_revision
 
 from mlx_reason_ct._payloads import JsonValue
 from mlx_reason_ct.constrained import validate_response_choices
 
 if TYPE_CHECKING:
-    from medmlx_core.typing import MlxRuntime
 
     from mlx_reason_ct._native_types import Array, GenerationModel
     from mlx_reason_ct.constrained import ChoiceConstraint
@@ -68,43 +65,6 @@ KV_CACHE_DTYPES: tuple[KVCacheDtype, ...] = ("float32", "bfloat16")
 _CACHE_LIMIT_BYTES = 2 << 30
 # Guard process-global MLX cache limit and peak memory accounting across threads.
 _MLX_EXECUTION_LOCK = RLock()
-
-
-def _cache_limit_cap() -> int | None:
-    """Return the generation cap in bytes, or None when the environment turns it off."""
-    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
-    if raw is None or not raw.strip():
-        return _CACHE_LIMIT_BYTES
-    text = raw.strip().casefold()
-    if text in {"off", "unlimited", "none"}:
-        return None
-    if not (text.isascii() and text.isdigit()):
-        raise InvalidInputError(
-            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
-            f"'unlimited'; got {raw!r}"
-        )
-    return int(text) << 20
-
-
-@contextmanager
-def _bounded_cache_limit(mx: MlxRuntime) -> Generator[None]:
-    """Cap MLX's reusable buffer cache during generation, keeping any lower caller limit.
-
-    ``MEDMLX_MLX_CACHE_LIMIT_MB`` (MiB, or ``off``/``unlimited``/``none`` to leave the
-    current limit) replaces the 2 GiB default.
-    """
-    cap = _cache_limit_cap()
-    with _MLX_EXECUTION_LOCK:
-        if cap is None:
-            yield
-            return
-        previous = mx.set_cache_limit(cap)
-        try:
-            if previous < cap:
-                mx.set_cache_limit(previous)
-            yield
-        finally:
-            mx.set_cache_limit(previous)
 
 
 def _load_assets(model_dir: Path) -> Processor:
@@ -581,7 +541,7 @@ def write_report(
     with _MLX_EXECUTION_LOCK:
         started = perf_counter()
         mx.reset_peak_memory()
-        with _bounded_cache_limit(mx):
+        with bounded_cache_limit(mx, _CACHE_LIMIT_BYTES):
             model = _load_model(
                 model_dir,
                 precision=native_profile,
@@ -990,7 +950,7 @@ class CTSession:
             with _MLX_EXECUTION_LOCK:
                 started = perf_counter()
                 mx.reset_peak_memory()
-                with _bounded_cache_limit(mx):
+                with bounded_cache_limit(mx, _CACHE_LIMIT_BYTES):
                     processor, model, ct = self._encode(source, anatomy_region)
                     constraint = None
                     if choices is not None:

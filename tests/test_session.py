@@ -9,7 +9,6 @@ from typing import cast
 
 import numpy as np
 import pytest
-from medmlx_core.typing import MlxRuntime
 
 from mlx_reason_ct import api
 from mlx_reason_ct._host_types import Nibabel
@@ -795,55 +794,3 @@ def test_validate_generation_options_rejects_image_pad_injection() -> None:
                 {"role": "tool", "content": "<|image_pad|>"},
             ],
         )
-
-
-class _FakeCacheMx:
-    """Records cache-limit calls without a GPU."""
-
-    def __init__(self, limit: int) -> None:
-        self.limit = limit
-        self.calls: list[int] = []
-
-    def set_cache_limit(self, value: int) -> int:
-        previous, self.limit = self.limit, value
-        self.calls.append(value)
-        return previous
-
-
-@pytest.mark.parametrize(
-    ("setting", "caller", "inside"),
-    [
-        (None, 8 << 30, 2 << 30),
-        ("256", 8 << 30, 256 << 20),
-        (" 4096 ", 1 << 30, 1 << 30),
-        ("0", 8 << 30, 0),
-        ("OFF", 8 << 30, 8 << 30),
-        ("unlimited", 1 << 30, 1 << 30),
-    ],
-)
-def test_cache_limit_override_is_lower_only_and_restored(
-    monkeypatch: pytest.MonkeyPatch, setting: str | None, caller: int, inside: int
-) -> None:
-    """MEDMLX_MLX_CACHE_LIMIT_MB replaces the default cap but never raises a caller limit."""
-    if setting is None:
-        monkeypatch.delenv("MEDMLX_MLX_CACHE_LIMIT_MB", raising=False)
-    else:
-        monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", setting)
-    fake = _FakeCacheMx(caller)
-    with api._bounded_cache_limit(cast(MlxRuntime, fake)):  # pyright: ignore[reportPrivateUsage]
-        assert fake.limit == inside
-    assert fake.limit == caller
-
-
-@pytest.mark.parametrize("setting", ["-1", "1.5", "abc", "١٢"])
-def test_cache_limit_override_rejects_invalid_values(
-    monkeypatch: pytest.MonkeyPatch, setting: str
-) -> None:
-    monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", setting)
-    fake = _FakeCacheMx(1 << 30)
-    with (
-        pytest.raises(InvalidInputError, match="MEDMLX_MLX_CACHE_LIMIT_MB"),
-        api._bounded_cache_limit(cast(MlxRuntime, fake)),  # pyright: ignore[reportPrivateUsage]
-    ):
-        pass
-    assert fake.calls == []
