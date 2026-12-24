@@ -193,21 +193,6 @@ def sum_square(square: Array) -> Array:
     )[0]
 
 
-def sum_product(product: Array) -> Array:
-    """Sum ``(..., rows, W)`` products over the second-to-last axis into ``(..., W)``."""
-    width = product.shape[-1]
-    shape = (*product.shape[:-2], width)
-    outputs = product.size // width
-    return kernel("triangle_sum")(
-        inputs=[product],
-        template=[("Width", width), ("Outputs", outputs)],
-        grid=(outputs, 1, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[shape],
-        output_dtypes=[mx.float32],
-    )[0]
-
-
 def _operand(values: Array) -> Array:
     # Widening to FP32 is exact; BF16 and FP32 operands are read in place.
     return values if values.dtype in (mx.bfloat16, mx.float32) else values.astype(mx.float32)
