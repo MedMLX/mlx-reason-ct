@@ -66,7 +66,7 @@ def main() -> int:
             "chest/abdomen lung detection",
         )
         command.add_argument("--enable-thinking", action="store_true")
-        command.add_argument("--max-new-tokens", type=int, default=1024)
+        command.add_argument("--max-new-tokens", type=int, default=2048)
         command.add_argument(
             "--precision", choices=tuple(PRECISION_PROFILES), default="fast-bf16"
         )
