@@ -31,6 +31,7 @@ def bare_native_model() -> Callable[..., NativeModel]:
         model.accumulate_float32 = precision == "bfloat16_matmul"
         model.weights = {}
         model.quantized_layers = {}
+        model.quantized_embeddings = {}
         return model
 
     return build

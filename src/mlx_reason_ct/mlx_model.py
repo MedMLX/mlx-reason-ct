@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
@@ -37,6 +38,7 @@ from mlx_reason_ct.runtime import import_mlx
 mx: MlxRuntime = import_mlx()
 _nn_module = import_module("mlx.nn")
 nn: NeuralRuntime = cast(NeuralRuntime, _nn_module)
+_quant_core = cast("_QuantizeCore", import_module("mlx.core"))
 # Admit Metal before loading the adapted recurrence kernels.
 if not TYPE_CHECKING:
     gated_delta = import_module("mlx_reason_ct.gated_delta")
@@ -44,17 +46,48 @@ if not TYPE_CHECKING:
 
 type QuantizeMode = Literal["none", "8bit", "4bit"]
 type KVCacheDtype = Literal["float32", "bfloat16"]
+type _QWeight = tuple[Array, Array, Array]
 
 QUANTIZE_BITS: dict[str, int | None] = {"none": None, "8bit": 8, "4bit": 4}
 QUANTIZE_GROUP_SIZE = 64
 KV_CACHE_DTYPES: tuple[KVCacheDtype, ...] = ("float32", "bfloat16")
+_EMBED_WEIGHT_NAME = "model.language_model.embed_tokens.weight"
+_EMBED_PREFIX = "model.language_model.embed_tokens"
 # Keep tiny gated-delta exponential-decay gate projections (<8 MB across all 24 layers)
 # unquantized so recurrent decay rates stay numerically faithful.
 _SENSITIVE_DECODER_WEIGHT_SUFFIXES = (".in_proj_a.weight", ".in_proj_b.weight")
 
 
+class _QuantizeCore(Protocol):
+    def quantize(
+        self,
+        w: Array,
+        group_size: int | None = None,
+        bits: int | None = None,
+        mode: str = "affine",
+    ) -> tuple[Array, Array, Array]: ...
+
+    def quantized_matmul(
+        self,
+        x: Array,
+        w: Array,
+        scales: Array,
+        biases: Array | None = None,
+        transpose: bool = True,
+        group_size: int | None = None,
+        bits: int | None = None,
+        mode: str = "affine",
+    ) -> Array: ...
+
+
 class _LinearModule(Protocol):
     weight: Array
+
+
+class _QuantizedTensorHolder(Protocol):
+    weight: Array
+    scales: Array
+    biases: Array | None
 
 
 class _QuantizedLinear(Protocol):
@@ -65,6 +98,20 @@ class _QuantizedLinear(Protocol):
     group_size: int
 
     def __call__(self, x: Array) -> Array: ...
+
+
+class _QuantizedEmbedding(Protocol):
+    weight: Array
+    scales: Array
+    biases: Array | None
+    bits: int
+    group_size: int
+    num_embeddings: int
+    dims: int
+
+    def __call__(self, x: Array) -> Array: ...
+
+    def as_linear(self, x: Array) -> Array: ...
 
 
 class _LinearFactory(Protocol):
@@ -81,8 +128,20 @@ class _QuantizedLinearFactory(Protocol):
     ) -> _QuantizedLinear: ...
 
 
+class _QuantizedEmbeddingFactory(Protocol):
+    def __call__(
+        self,
+        num_embeddings: int,
+        dims: int,
+        group_size: int | None = None,
+        bits: int | None = None,
+        mode: str = "affine",
+    ) -> _QuantizedEmbedding: ...
+
+
 _LinearCls = cast(_LinearFactory, _nn_module.Linear)
 _QuantizedLinearCls = cast(_QuantizedLinearFactory, _nn_module.QuantizedLinear)
+_QuantizedEmbeddingCls = cast(_QuantizedEmbeddingFactory, _nn_module.QuantizedEmbedding)
 
 
 def _is_quantizable_decoder_weight(name: str, value: Array, group_size: int) -> bool:
@@ -96,22 +155,59 @@ def _is_quantizable_decoder_weight(name: str, value: Array, group_size: int) -> 
     )
 
 
-def _quantize_linear_weight(weight: Array, *, bits: int, group_size: int) -> _QuantizedLinear:
-    """Pack a 2D BF16 weight into an evaluated native ``mlx.nn.QuantizedLinear`` layer."""
+def _is_quantizable_embedding_weight(
+    name: str, value: Array, *, bits: int, group_size: int
+) -> bool:
+    """Whether ``name`` is the tied embedding and LM head matrix, quantized in 8-bit mode only.
+
+    On HCC_063 the 8-bit matrix kept all 433 greedy report tokens; the 4-bit one
+    changed the first.
+    """
+    return (
+        bits == 8
+        and name == _EMBED_WEIGHT_NAME
+        and value.ndim == 2
+        and value.shape[1] % group_size == 0
+    )
+
+
+def _quantize_linear_weight(
+    weight: Array, *, bits: int, group_size: int, evaluate: bool = True
+) -> tuple[_QuantizedLinear, tuple[Array, ...]]:
+    """Pack a 2D BF16 weight into an ``mlx.nn.QuantizedLinear`` layer."""
     # Construct a 1x1 shell so from_linear does not allocate an unused full random weight matrix.
     shell = _LinearCls(1, 1, bias=False)
     shell.weight = weight
     layer = _QuantizedLinearCls.from_linear(shell, group_size=group_size, bits=bits)
-    arrays = (layer.weight, layer.scales) if layer.biases is None else (
-        layer.weight,
-        layer.scales,
-        layer.biases,
+    arrays: tuple[Array, ...] = (
+        (layer.weight, layer.scales)
+        if layer.biases is None
+        else (layer.weight, layer.scales, layer.biases)
     )
-    mx.eval(*arrays)
-    return layer
+    if evaluate:
+        mx.eval(*arrays)
+    return layer, arrays
 
 
-def _quantized_layer_nbytes(layer: _QuantizedLinear) -> int:
+def _quantize_embedding_weight(
+    weight: Array, *, bits: int, group_size: int, evaluate: bool = True
+) -> tuple[_QuantizedEmbedding, tuple[Array, ...]]:
+    """Pack the tied BF16 embedding matrix into an ``mlx.nn.QuantizedEmbedding`` layer."""
+    # Initialize a minimal (1, group_size) shell so MLX never allocates a random 1.27 GB buffer.
+    layer = _QuantizedEmbeddingCls(1, group_size, group_size=group_size, bits=bits)
+    qw, qs, qb = _quant_core.quantize(weight, group_size=group_size, bits=bits)
+    layer.weight = qw
+    layer.scales = qs
+    layer.biases = qb
+    layer.num_embeddings = int(weight.shape[0])
+    layer.dims = int(weight.shape[1])
+    arrays: tuple[Array, ...] = (layer.weight, layer.scales, qb)
+    if evaluate:
+        mx.eval(*arrays)
+    return layer, arrays
+
+
+def _quantized_layer_nbytes(layer: _QuantizedTensorHolder) -> int:
     total = int(layer.weight.nbytes) + int(layer.scales.nbytes)
     if layer.biases is not None:
         total += int(layer.biases.nbytes)
@@ -148,6 +244,70 @@ def _rotary_fp32(x: Array, positions: Array, inv_freq: Array) -> Array:
     return mx.concatenate([head * cos + rotated * sin, tail], axis=-1)
 
 
+def _qproj_step(
+    x: Array, qweight: _QWeight, bits: int, group_size: int
+) -> Array:
+    weight, scales, biases = qweight
+    return _quant_core.quantized_matmul(
+        x.astype(mx.bfloat16),
+        weight,
+        scales,
+        biases,
+        transpose=True,
+        group_size=group_size,
+        bits=bits,
+        mode="affine",
+    ).astype(mx.float32)
+
+
+def _linear_layer_impl[W](
+    proj: Callable[[Array, W], Array],
+    x: Array,
+    conv: Array,
+    recurrent: Array,
+    w_in_norm: Array,
+    w_qkv: W,
+    w_conv: Array,
+    w_a: Array,
+    w_b: Array,
+    dt_bias: Array,
+    a_log: Array,
+    w_norm: Array,
+    w_z: W,
+    w_out: W,
+    w_post_norm: Array,
+    w_gate: W,
+    w_up: W,
+    w_down: W,
+) -> tuple[Array, Array, Array]:
+    h = _rms_fp32(x, w_in_norm)
+    qkv = proj(h, w_qkv)
+    conv_input = mx.concatenate([conv, qkv], axis=1)
+    new_conv = mx.contiguous(conv_input[:, -3:])
+    qkv = _silu_fp32(
+        mx.conv1d(conv_input, mx.transpose(w_conv.astype(qkv.dtype), (0, 2, 1)), groups=8192)
+    )
+    q, k, v = mx.split(qkv, [2048, 4096], axis=-1)
+    q, k = mx.reshape(q, (1, 1, 16, 128)), mx.reshape(k, (1, 1, 16, 128))
+    v = mx.reshape(v, (1, 1, 32, 128))
+    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * (128**-0.5)
+    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+    a = _gemv_step(h, w_a) + dt_bias.astype(mx.float32)
+    beta = _sigmoid_fp32(_gemv_step(h, w_b))
+    softplus = mx.where(a > 20, a, mx.log1p(mx.exp(a)))
+    log_decay = -mx.exp(a_log.astype(mx.float32)) * softplus
+    attn_h, new_rec = gated_delta.gated_delta_kernel(
+        q, k, v, mx.exp(log_decay), beta, recurrent
+    )
+    attn_h = (attn_h * mx.rsqrt(mx.mean(attn_h * attn_h, axis=-1, keepdims=True) + 1e-6)) * w_norm
+    z = mx.reshape(proj(h, w_z), (1, 1, 32, 128))
+    attn_h = attn_h * _silu_fp32(z)
+    x = x + proj(mx.reshape(attn_h, (1, 1, -1)), w_out)
+    ffn_h = _rms_fp32(x, w_post_norm)
+    x = x + proj(_silu_fp32(proj(ffn_h, w_gate)) * proj(ffn_h, w_up), w_down)
+    return x, new_conv, new_rec
+
+
 @mx.compile
 def _compiled_linear_layer(
     x: Array,
@@ -168,32 +328,97 @@ def _compiled_linear_layer(
     w_up: Array,
     w_down: Array,
 ) -> tuple[Array, Array, Array]:
+    return _linear_layer_impl(
+        _gemv_step,
+        x,
+        conv,
+        recurrent,
+        w_in_norm,
+        w_qkv,
+        w_conv,
+        w_a,
+        w_b,
+        dt_bias,
+        a_log,
+        w_norm,
+        w_z,
+        w_out,
+        w_post_norm,
+        w_gate,
+        w_up,
+        w_down,
+    )
+
+
+@lru_cache(maxsize=4)
+def _compiled_quantized_linear_layer(
+    bits: int, group_size: int
+) -> Callable[..., tuple[Array, Array, Array]]:
+    def proj(inp: Array, qw: _QWeight) -> Array:
+        return _qproj_step(inp, qw, bits, group_size)
+
+    @mx.compile
+    def step(
+        x: Array,
+        conv: Array,
+        recurrent: Array,
+        w_in_norm: Array,
+        w_qkv: _QWeight,
+        w_conv: Array,
+        w_a: Array,
+        w_b: Array,
+        dt_bias: Array,
+        a_log: Array,
+        w_norm: Array,
+        w_z: _QWeight,
+        w_out: _QWeight,
+        w_post_norm: Array,
+        w_gate: _QWeight,
+        w_up: _QWeight,
+        w_down: _QWeight,
+    ) -> tuple[Array, Array, Array]:
+        return _linear_layer_impl(
+            proj,
+            x,
+            conv,
+            recurrent,
+            w_in_norm,
+            w_qkv,
+            w_conv,
+            w_a,
+            w_b,
+            dt_bias,
+            a_log,
+            w_norm,
+            w_z,
+            w_out,
+            w_post_norm,
+            w_gate,
+            w_up,
+            w_down,
+        )
+
+    return step
+
+
+def _full_qkv_impl[W](
+    proj: Callable[[Array, W], Array],
+    x: Array,
+    positions: Array,
+    inv_freq: Array,
+    w_in_norm: Array,
+    w_q: W,
+    w_qn: Array,
+    w_k: W,
+    w_kn: Array,
+    w_v: W,
+) -> tuple[Array, Array, Array, Array]:
     h = _rms_fp32(x, w_in_norm)
-    qkv = _gemv_step(h, w_qkv)
-    conv_input = mx.concatenate([conv, qkv], axis=1)
-    new_conv = mx.contiguous(conv_input[:, -3:])
-    qkv = _silu_fp32(
-        mx.conv1d(conv_input, mx.transpose(w_conv.astype(qkv.dtype), (0, 2, 1)), groups=8192)
-    )
-    q, k, v = mx.split(qkv, [2048, 4096], axis=-1)
-    q, k = mx.reshape(q, (1, 1, 16, 128)), mx.reshape(k, (1, 1, 16, 128))
-    v = mx.reshape(v, (1, 1, 32, 128))
-    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * (128**-0.5)
-    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
-    a = _gemv_step(h, w_a) + dt_bias.astype(mx.float32)
-    beta = _sigmoid_fp32(_gemv_step(h, w_b))
-    softplus = mx.where(a > 20, a, mx.log1p(mx.exp(a)))
-    log_decay = -mx.exp(a_log.astype(mx.float32)) * softplus
-    attn_h, new_rec = gated_delta.gated_delta_kernel(
-        q, k, v, mx.exp(log_decay), beta, recurrent
-    )
-    attn_h = (attn_h * mx.rsqrt(mx.mean(attn_h * attn_h, axis=-1, keepdims=True) + 1e-6)) * w_norm
-    z = mx.reshape(_gemv_step(h, w_z), (1, 1, 32, 128))
-    attn_h = attn_h * _silu_fp32(z)
-    x = x + _gemv_step(mx.reshape(attn_h, (1, 1, -1)), w_out)
-    ffn_h = _rms_fp32(x, w_post_norm)
-    x = x + _gemv_step(_silu_fp32(_gemv_step(ffn_h, w_gate)) * _gemv_step(ffn_h, w_up), w_down)
-    return x, new_conv, new_rec
+    q, gate = mx.split(mx.reshape(proj(h, w_q), (1, 1, 16, 512)), 2, axis=-1)
+    q = mx.transpose(_rms_fp32(q, w_qn), (0, 2, 1, 3))
+    k = mx.transpose(_rms_fp32(mx.reshape(proj(h, w_k), (1, 1, 4, 256)), w_kn), (0, 2, 1, 3))
+    v = mx.transpose(mx.reshape(proj(h, w_v), (1, 1, 4, 256)), (0, 2, 1, 3))
+    return _rotary_fp32(q, positions, inv_freq), _rotary_fp32(k, positions, inv_freq), v, gate
 
 
 @mx.compile
@@ -208,12 +433,33 @@ def _compiled_full_qkv(
     w_kn: Array,
     w_v: Array,
 ) -> tuple[Array, Array, Array, Array]:
-    h = _rms_fp32(x, w_in_norm)
-    q, gate = mx.split(mx.reshape(_gemv_step(h, w_q), (1, 1, 16, 512)), 2, axis=-1)
-    q = mx.transpose(_rms_fp32(q, w_qn), (0, 2, 1, 3))
-    k = mx.transpose(_rms_fp32(mx.reshape(_gemv_step(h, w_k), (1, 1, 4, 256)), w_kn), (0, 2, 1, 3))
-    v = mx.transpose(mx.reshape(_gemv_step(h, w_v), (1, 1, 4, 256)), (0, 2, 1, 3))
-    return _rotary_fp32(q, positions, inv_freq), _rotary_fp32(k, positions, inv_freq), v, gate
+    return _full_qkv_impl(
+        _gemv_step, x, positions, inv_freq, w_in_norm, w_q, w_qn, w_k, w_kn, w_v
+    )
+
+
+@lru_cache(maxsize=4)
+def _compiled_quantized_full_qkv(
+    bits: int, group_size: int
+) -> Callable[..., tuple[Array, Array, Array, Array]]:
+    def proj(inp: Array, qw: _QWeight) -> Array:
+        return _qproj_step(inp, qw, bits, group_size)
+
+    @mx.compile
+    def step(
+        x: Array,
+        positions: Array,
+        inv_freq: Array,
+        w_in_norm: Array,
+        w_q: _QWeight,
+        w_qn: Array,
+        w_k: _QWeight,
+        w_kn: Array,
+        w_v: _QWeight,
+    ) -> tuple[Array, Array, Array, Array]:
+        return _full_qkv_impl(proj, x, positions, inv_freq, w_in_norm, w_q, w_qn, w_k, w_kn, w_v)
+
+    return step
 
 
 @mx.compile
@@ -250,6 +496,23 @@ def _compiled_full_kv_sdpa_bf16(
     return attn, k_buf, v_buf
 
 
+def _full_post_impl[W](
+    proj: Callable[[Array, W], Array],
+    x: Array,
+    attn: Array,
+    gate: Array,
+    w_o: W,
+    w_post_norm: Array,
+    w_gate: W,
+    w_up: W,
+    w_down: W,
+) -> Array:
+    h_attn = mx.reshape(mx.transpose(attn, (0, 2, 1, 3)), (1, 1, -1))
+    x = x + proj(h_attn * _sigmoid_fp32(mx.reshape(gate, (1, 1, -1))), w_o)
+    ffn_h = _rms_fp32(x, w_post_norm)
+    return x + proj(_silu_fp32(proj(ffn_h, w_gate)) * proj(ffn_h, w_up), w_down)
+
+
 @mx.compile
 def _compiled_full_post(
     x: Array,
@@ -261,10 +524,28 @@ def _compiled_full_post(
     w_up: Array,
     w_down: Array,
 ) -> Array:
-    h_attn = mx.reshape(mx.transpose(attn, (0, 2, 1, 3)), (1, 1, -1))
-    x = x + _gemv_step(h_attn * _sigmoid_fp32(mx.reshape(gate, (1, 1, -1))), w_o)
-    ffn_h = _rms_fp32(x, w_post_norm)
-    return x + _gemv_step(_silu_fp32(_gemv_step(ffn_h, w_gate)) * _gemv_step(ffn_h, w_up), w_down)
+    return _full_post_impl(_gemv_step, x, attn, gate, w_o, w_post_norm, w_gate, w_up, w_down)
+
+
+@lru_cache(maxsize=4)
+def _compiled_quantized_full_post(bits: int, group_size: int) -> Callable[..., Array]:
+    def proj(inp: Array, qw: _QWeight) -> Array:
+        return _qproj_step(inp, qw, bits, group_size)
+
+    @mx.compile
+    def step(
+        x: Array,
+        attn: Array,
+        gate: Array,
+        w_o: _QWeight,
+        w_post_norm: Array,
+        w_gate: _QWeight,
+        w_up: _QWeight,
+        w_down: _QWeight,
+    ) -> Array:
+        return _full_post_impl(proj, x, attn, gate, w_o, w_post_norm, w_gate, w_up, w_down)
+
+    return step
 
 
 _compiled_final_rms = mx.compile(_rms_fp32)
@@ -349,11 +630,13 @@ class NativeModel:
         Rejects unknown native profile names, unsupported quantization combinations,
         and cache tensors that are not FP32. ``quantize`` opts into native MLX affine
         8-bit or 4-bit quantization (group size 64) for Qwen3.5 language decoder linear
-        projections while keeping the vision encoder, embeddings, norms, convolutions,
-        and recurrent decay gates in BF16/FP32. ``kv_cache_dtype`` selects FP32 or BF16
-        KV storage under ``bfloat16_matmul`` (defaulting to BF16 when quantized, FP32
-        otherwise). ``bounded`` fills one FFN residual destination; ``concatenate``
-        retains all chunk outputs until concatenation for throughput comparisons.
+        projections, and in 8-bit mode the tied ``embed_tokens`` matrix, while keeping the
+        vision encoder, norms, convolutions, and recurrent decay gates in BF16/FP32.
+        ``kv_cache_dtype``
+        selects FP32 or BF16 KV storage under ``bfloat16_matmul`` (defaulting to BF16
+        when quantized, FP32 otherwise). ``bounded`` fills one FFN residual destination;
+        ``concatenate`` retains all chunk outputs until concatenation for throughput
+        comparisons.
         """
         if precision not in {"bfloat16_matmul", "source_bfloat16"}:
             raise InvalidInputError("Unsupported NV-Reason-CT precision profile")
@@ -389,12 +672,23 @@ class NativeModel:
         self._model_dir = model_dir
         self.weights: dict[str, Array] = {}
         self.quantized_layers: dict[str, _QuantizedLinear] = {}
+        self.quantized_embeddings: dict[str, _QuantizedEmbedding] = {}
         for shard in SHARDS:
-            self.weights.update(self._read_shard(shard))
+            loaded = self._read_shard(shard, evaluate=self.quantize_bits is None)
+            names = tuple(loaded)
+            self.weights.update(loaded)
+            del loaded
             if self.quantize_bits is not None:
-                self.quantize_decoder_weights(
-                    bits=self.quantize_bits, group_size=self.quantize_group_size
+                created = self._quantize_candidates(
+                    names, bits=self.quantize_bits, group_size=self.quantize_group_size
                 )
+                remaining = [self.weights[name] for name in names if name in self.weights]
+                batch = [*created, *remaining]
+                if batch:
+                    mx.eval(*batch)
+                del created, remaining, batch
+        if self.quantize_bits is not None:
+            mx.clear_cache()
         self.delta = gated_delta
         self.eos_ids: tuple[int, ...] = tuple(
             json.loads((model_dir / "generation_config.json").read_text())["eos_token_id"]
@@ -435,8 +729,8 @@ class NativeModel:
         self.vision_sin, self.vision_cos = self._vision_constants()
         self._vision_available = True
 
-    def _read_shard(self, shard: str) -> dict[str, Array]:
-        """Read one FP32 shard of the bundle and return its tensors evaluated as BF16."""
+    def _read_shard(self, shard: str, *, evaluate: bool = True) -> dict[str, Array]:
+        """Read one FP32 shard of the bundle and return its tensors cast to BF16."""
         loaded = cast("dict[str, Array]", mx.load(str(self._model_dir / "mlx" / shard)))
         for name, value in loaded.items():
             if value.dtype != mx.float32:
@@ -445,7 +739,8 @@ class NativeModel:
             # lossless; FP32 arithmetic widens it again (see bf16_gemv).
             loaded[name] = value.astype(mx.bfloat16)
         # Materialize per shard so the FP32 tensors are never all held at once.
-        mx.eval(*loaded.values())
+        if evaluate and loaded:
+            mx.eval(*loaded.values())
         return loaded
 
     def _vision_constants(self) -> tuple[Array, Array]:
@@ -532,40 +827,52 @@ class NativeModel:
     def _quantized_layer(self, name: str) -> _QuantizedLinear | None:
         return self.quantized_layers.get(name)
 
-    def quantize_decoder_weights(
-        self, *, bits: int, group_size: int = QUANTIZE_GROUP_SIZE
-    ) -> int:
-        """Quantize eligible decoder linear weights in ``self.weights`` in place.
+    def _quantize_candidates(
+        self, names: Iterable[str], *, bits: int, group_size: int
+    ) -> list[Array]:
+        """Replace eligible decoder weights in ``names`` and return the unevaluated arrays.
 
-        Each converted projection moves from ``self.weights`` into
-        ``self.quantized_layers`` as an evaluated ``mlx.nn.QuantizedLinear`` and its
-        BF16 tensor is dropped immediately so per-shard loading never holds both forms.
-        Vision weights, embeddings, norms, convolutions and decay gates stay unquantized.
+        Linear weights move to ``quantized_layers`` and, at 8 bits, the tied
+        ``embed_tokens`` to ``quantized_embeddings``. Vision weights, norms, convolutions
+        and decay gates stay unquantized.
         """
         if bits not in {4, 8}:
             raise InvalidInputError(f"Unsupported quantization bit width: {bits}")
         layers = self.quantized_layers
-        converted = 0
-        for name in list(self.weights):
-            value = self.weights[name]
-            if not _is_quantizable_decoder_weight(name, value, group_size):
+        embeddings = self.quantized_embeddings
+        created: list[Array] = []
+        for name in list(names):
+            value = self.weights.get(name)
+            if value is None:
                 continue
             prefix = name.removesuffix(".weight")
-            layers[prefix] = _quantize_linear_weight(value, bits=bits, group_size=group_size)
+            if _is_quantizable_decoder_weight(name, value, group_size):
+                ql, arrays = _quantize_linear_weight(
+                    value, bits=bits, group_size=group_size, evaluate=False
+                )
+                layers[prefix] = ql
+            elif _is_quantizable_embedding_weight(name, value, bits=bits, group_size=group_size):
+                qe, arrays = _quantize_embedding_weight(
+                    value, bits=bits, group_size=group_size, evaluate=False
+                )
+                embeddings[prefix] = qe
+            else:
+                continue
             del self.weights[name]
-            converted += 1
-        if converted:
+            created.extend(arrays)
+        if created:
             self.quantize = "4bit" if bits == 4 else "8bit"
             self.quantize_bits = bits
             self.quantize_group_size = group_size
-            self._compile_ready = False
-        return converted
+            self._compile_ready = None
+        return created
 
     def weight_nbytes(self) -> int:
-        """Return total resident weight bytes across dense tensors and quantized layers."""
+        """Return total resident weight bytes across dense and quantized tensors."""
         total = sum(int(tensor.nbytes) for tensor in self.weights.values())
+        total += sum(_quantized_layer_nbytes(layer) for layer in self.quantized_layers.values())
         return total + sum(
-            _quantized_layer_nbytes(layer) for layer in self.quantized_layers.values()
+            _quantized_layer_nbytes(layer) for layer in self.quantized_embeddings.values()
         )
 
     def _project_bf16(self, x: Array, name: str) -> Array:
@@ -1123,16 +1430,68 @@ class NativeModel:
 
     def embed(self, ids: Array) -> Array:
         """Look up token embeddings for integer ``ids``."""
-        value = self.weights["model.language_model.embed_tokens.weight"][ids]
+        qe = self.quantized_embeddings.get(_EMBED_PREFIX)
+        if qe is not None:
+            value = qe(ids[None])[0] if ids.ndim == 0 else qe(ids)
+        else:
+            value = self.weights[_EMBED_WEIGHT_NAME][ids]
         return value if self.precision == "source_bfloat16" else value.astype(mx.float32)
+
+    def _has_quantized_compile_layers(self) -> bool:
+        bits = self.quantize_bits
+        group_size = self.quantize_group_size
+        # 4-bit decoding stays eager: the compiled step fuses elementwise rounding
+        # differently and changed the HCC_063 report from token 41, while the 8-bit
+        # report kept all 433 tokens.
+        if bits != 8:
+            return False
+        qlayers = self.quantized_layers
+        for i in range(32):
+            p = f"model.language_model.layers.{i}"
+            if (i + 1) % 4:
+                proj_names = (
+                    f"{p}.linear_attn.in_proj_qkv",
+                    f"{p}.linear_attn.in_proj_z",
+                    f"{p}.linear_attn.out_proj",
+                )
+                if f"{p}.linear_attn.in_proj_a.weight" not in self.weights:
+                    return False
+                if f"{p}.linear_attn.in_proj_b.weight" not in self.weights:
+                    return False
+            else:
+                proj_names = (
+                    f"{p}.self_attn.q_proj",
+                    f"{p}.self_attn.k_proj",
+                    f"{p}.self_attn.v_proj",
+                    f"{p}.self_attn.o_proj",
+                )
+            for name in (
+                *proj_names,
+                f"{p}.mlp.gate_proj",
+                f"{p}.mlp.up_proj",
+                f"{p}.mlp.down_proj",
+            ):
+                ql = qlayers.get(name)
+                if (
+                    ql is None
+                    or ql.biases is None
+                    or ql.bits != bits
+                    or ql.group_size != group_size
+                ):
+                    return False
+        return True
 
     def _can_compile_decode(self) -> bool:
         ready = cast(bool | None, getattr(self, "_compile_ready", None))
         if ready is None:
+            dense_valid = (
+                not self.quantized_layers
+                and "model.language_model.layers.0.linear_attn.in_proj_qkv.weight" in self.weights
+            )
+            quantized_valid = bool(self.quantized_layers) and self._has_quantized_compile_layers()
             ready = (
                 self.accumulate_float32
-                and not self.quantized_layers
-                and "model.language_model.layers.0.linear_attn.in_proj_qkv.weight" in self.weights
+                and (dense_valid or quantized_valid)
                 and all(
                     w.dtype == mx.bfloat16
                     for k, w in self.weights.items()
@@ -1151,8 +1510,31 @@ class NativeModel:
     def _decode_compiled_step(
         self, x: Array, positions: Array, cache: DecoderCache
     ) -> tuple[Array, DecoderCache]:
-        """Run a compiled single-token fast-bf16 decode step across all 32 layers."""
+        """Run a compiled single-token fast-bf16 or quantized decode step across all 32 layers."""
         w = self.weights
+        q_fns: (
+            tuple[
+                Callable[..., tuple[Array, Array, Array]],
+                Callable[..., tuple[Array, Array, Array, Array]],
+                Callable[..., Array],
+                dict[str, _QuantizedLinear],
+            ]
+            | None
+        ) = None
+        if self.quantized_layers:
+            assert self.quantize_bits is not None
+            q_fns = (
+                _compiled_quantized_linear_layer(self.quantize_bits, self.quantize_group_size),
+                _compiled_quantized_full_qkv(self.quantize_bits, self.quantize_group_size),
+                _compiled_quantized_full_post(self.quantize_bits, self.quantize_group_size),
+                self.quantized_layers,
+            )
+
+        def qargs(qlayers: dict[str, _QuantizedLinear], name: str) -> _QWeight:
+            layer = qlayers[name]
+            assert layer.biases is not None
+            return layer.weight, layer.scales, layer.biases
+
         chunk_size = cache.kv_chunk_size
         offset = cache.offset
         required = offset + 1
@@ -1172,37 +1554,73 @@ class NativeModel:
                     recurrent = mx.zeros((1, 32, 128, 128), dtype=mx.float32)
                 else:
                     recurrent = recurrent.astype(mx.float32)
-                x, st["conv"], st["recurrent"] = _compiled_linear_layer(
-                    x,
-                    conv,
-                    recurrent,
-                    w[p + ".input_layernorm.weight"],
-                    w[p + ".linear_attn.in_proj_qkv.weight"],
-                    w[p + ".linear_attn.conv1d.weight"],
-                    w[p + ".linear_attn.in_proj_a.weight"],
-                    w[p + ".linear_attn.in_proj_b.weight"],
-                    w[p + ".linear_attn.dt_bias"],
-                    w[p + ".linear_attn.A_log"],
-                    w[p + ".linear_attn.norm.weight"],
-                    w[p + ".linear_attn.in_proj_z.weight"],
-                    w[p + ".linear_attn.out_proj.weight"],
-                    w[p + ".post_attention_layernorm.weight"],
-                    w[p + ".mlp.gate_proj.weight"],
-                    w[p + ".mlp.up_proj.weight"],
-                    w[p + ".mlp.down_proj.weight"],
-                )
+                if q_fns is not None:
+                    q_linear_step, _, _, qlayers = q_fns
+                    x, st["conv"], st["recurrent"] = q_linear_step(
+                        x,
+                        conv,
+                        recurrent,
+                        w[p + ".input_layernorm.weight"],
+                        qargs(qlayers, p + ".linear_attn.in_proj_qkv"),
+                        w[p + ".linear_attn.conv1d.weight"],
+                        w[p + ".linear_attn.in_proj_a.weight"],
+                        w[p + ".linear_attn.in_proj_b.weight"],
+                        w[p + ".linear_attn.dt_bias"],
+                        w[p + ".linear_attn.A_log"],
+                        w[p + ".linear_attn.norm.weight"],
+                        qargs(qlayers, p + ".linear_attn.in_proj_z"),
+                        qargs(qlayers, p + ".linear_attn.out_proj"),
+                        w[p + ".post_attention_layernorm.weight"],
+                        qargs(qlayers, p + ".mlp.gate_proj"),
+                        qargs(qlayers, p + ".mlp.up_proj"),
+                        qargs(qlayers, p + ".mlp.down_proj"),
+                    )
+                else:
+                    x, st["conv"], st["recurrent"] = _compiled_linear_layer(
+                        x,
+                        conv,
+                        recurrent,
+                        w[p + ".input_layernorm.weight"],
+                        w[p + ".linear_attn.in_proj_qkv.weight"],
+                        w[p + ".linear_attn.conv1d.weight"],
+                        w[p + ".linear_attn.in_proj_a.weight"],
+                        w[p + ".linear_attn.in_proj_b.weight"],
+                        w[p + ".linear_attn.dt_bias"],
+                        w[p + ".linear_attn.A_log"],
+                        w[p + ".linear_attn.norm.weight"],
+                        w[p + ".linear_attn.in_proj_z.weight"],
+                        w[p + ".linear_attn.out_proj.weight"],
+                        w[p + ".post_attention_layernorm.weight"],
+                        w[p + ".mlp.gate_proj.weight"],
+                        w[p + ".mlp.up_proj.weight"],
+                        w[p + ".mlp.down_proj.weight"],
+                    )
             else:
-                q, k, v, gate = _compiled_full_qkv(
-                    x,
-                    positions,
-                    self.text_inv_freq,
-                    w[p + ".input_layernorm.weight"],
-                    w[p + ".self_attn.q_proj.weight"],
-                    w[p + ".self_attn.q_norm.weight"],
-                    w[p + ".self_attn.k_proj.weight"],
-                    w[p + ".self_attn.k_norm.weight"],
-                    w[p + ".self_attn.v_proj.weight"],
-                )
+                if q_fns is not None:
+                    _, q_full_qkv, _, qlayers = q_fns
+                    q, k, v, gate = q_full_qkv(
+                        x,
+                        positions,
+                        self.text_inv_freq,
+                        w[p + ".input_layernorm.weight"],
+                        qargs(qlayers, p + ".self_attn.q_proj"),
+                        w[p + ".self_attn.q_norm.weight"],
+                        qargs(qlayers, p + ".self_attn.k_proj"),
+                        w[p + ".self_attn.k_norm.weight"],
+                        qargs(qlayers, p + ".self_attn.v_proj"),
+                    )
+                else:
+                    q, k, v, gate = _compiled_full_qkv(
+                        x,
+                        positions,
+                        self.text_inv_freq,
+                        w[p + ".input_layernorm.weight"],
+                        w[p + ".self_attn.q_proj.weight"],
+                        w[p + ".self_attn.q_norm.weight"],
+                        w[p + ".self_attn.k_proj.weight"],
+                        w[p + ".self_attn.k_norm.weight"],
+                        w[p + ".self_attn.v_proj.weight"],
+                    )
                 if chunk_size:
                     capacity = cache_capacity(required, chunk_size)
                     if "k" not in st:
@@ -1236,16 +1654,29 @@ class NativeModel:
                             q, k_step, v_step.astype(q.dtype), causal=True, offset=layer_offset
                         )
                     )
-                x = _compiled_full_post(
-                    x,
-                    attn,
-                    gate,
-                    w[p + ".self_attn.o_proj.weight"],
-                    w[p + ".post_attention_layernorm.weight"],
-                    w[p + ".mlp.gate_proj.weight"],
-                    w[p + ".mlp.up_proj.weight"],
-                    w[p + ".mlp.down_proj.weight"],
-                )
+                if q_fns is not None:
+                    _, _, q_full_post, qlayers = q_fns
+                    x = q_full_post(
+                        x,
+                        attn,
+                        gate,
+                        qargs(qlayers, p + ".self_attn.o_proj"),
+                        w[p + ".post_attention_layernorm.weight"],
+                        qargs(qlayers, p + ".mlp.gate_proj"),
+                        qargs(qlayers, p + ".mlp.up_proj"),
+                        qargs(qlayers, p + ".mlp.down_proj"),
+                    )
+                else:
+                    x = _compiled_full_post(
+                        x,
+                        attn,
+                        gate,
+                        w[p + ".self_attn.o_proj.weight"],
+                        w[p + ".post_attention_layernorm.weight"],
+                        w[p + ".mlp.gate_proj.weight"],
+                        w[p + ".mlp.up_proj.weight"],
+                        w[p + ".mlp.down_proj.weight"],
+                    )
         cache.offset += 1
         return _compiled_final_rms(x, w["model.language_model.norm.weight"]), cache
 
@@ -1328,7 +1759,11 @@ class NativeModel:
 
     def logits(self, hidden: Array) -> Array:
         """Project hidden states to vocabulary logits with the tied embedding matrix."""
-        weight = self.weights["model.language_model.embed_tokens.weight"]
+        qe = self.quantized_embeddings.get(_EMBED_PREFIX)
+        if qe is not None:
+            product = qe.as_linear(hidden)
+            return product if product.dtype == mx.float32 else product.astype(mx.float32)
+        weight = self.weights[_EMBED_WEIGHT_NAME]
         if hidden.dtype == mx.float32 and weight.dtype == mx.bfloat16:
             if math.prod(hidden.shape[:-1]) == 1:
                 return mx.reshape(gemv(mx.reshape(hidden, (-1,)), weight), (*hidden.shape[:-1], -1))

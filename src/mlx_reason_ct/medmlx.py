@@ -27,6 +27,7 @@ MODEL: ModelDeclaration = {
     "label": "NV-Reason-CT",
     "task": "report-generation",
     "run": "mlx_reason_ct.medmlx:run",
+    "validate_arguments": "mlx_reason_ct.medmlx:validate_arguments",
     "cohort": "mlx_reason_ct.medmlx:load_model",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "summary": "CT reporting and question answering with NV-Reason-CT on Metal; BF16 weights.",
@@ -46,6 +47,33 @@ type Precision = Literal["fast-bf16", "source-bf16"]
 type Quantize = Literal["none", "8bit", "4bit"]
 type KVCacheDtype = Literal["float32", "bfloat16"]
 type PrefillReuse = Literal["exact", "fast"]
+
+
+def validate_arguments(
+    *,
+    prompt: str | None = None,
+    anatomy_region: Region = "chest",
+    enable_thinking: bool = False,
+    max_new_tokens: int = 1024,
+    precision: Precision = "fast-bf16",
+    quantize: Quantize = "none",
+    kv_cache_dtype: KVCacheDtype | None = None,
+    history: Sequence[tuple[str, str]] | None = None,
+    tools: Sequence[Mapping[str, JsonValue]] | None = None,
+    tool_history: Sequence[Mapping[str, str]] | None = None,
+    response_choices: Sequence[str] | None = None,
+    tool_choice: Literal["required"] | None = None,
+    overwrite: bool = False,
+    **_: object,
+) -> None:
+    """Validate NV-Reason-CT generation options without reading files or weights."""
+    from mlx_reason_ct.api import validate_generation_options
+
+    validate_generation_options(
+        prompt, anatomy_region, enable_thinking, max_new_tokens, overwrite, precision, history,
+        tools=tools, tool_history=tool_history, response_choices=response_choices,
+        tool_choice=tool_choice, quantize=quantize, kv_cache_dtype=kv_cache_dtype,
+    )
 
 
 def run(

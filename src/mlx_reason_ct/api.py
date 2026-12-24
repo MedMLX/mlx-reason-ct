@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -14,13 +13,13 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.files import PathLike, input_file, publish
 from medmlx_core.outputs import artifact
+from medmlx_core.runtime import bounded_cache_limit
 from medmlx_core.weights import model_folder, weights_revision
 
 from mlx_reason_ct._payloads import JsonValue
 from mlx_reason_ct.constrained import validate_response_choices
 
 if TYPE_CHECKING:
-    from medmlx_core.typing import MlxRuntime
 
     from mlx_reason_ct._native_types import Array, GenerationModel
     from mlx_reason_ct.constrained import ChoiceConstraint
@@ -60,24 +59,12 @@ PRECISION_PROFILES: dict[str, str] = {
 }
 QUANTIZE_MODES: tuple[QuantizeMode, ...] = ("none", "8bit", "4bit")
 KV_CACHE_DTYPES: tuple[KVCacheDtype, ...] = ("float32", "bfloat16")
-# 2 GiB holds one prefill layer's working set without reallocation churn while
-# bounding buffer growth from FP32 shard loading and vision encoding.
+# Measured default (docs/technical.md, commit 7e0b0a3): a 2 GiB cap cut peak process
+# footprint from 22.13 to 13.76 GB with bit-identical prefill logits and no
+# established latency change. MEDMLX_MLX_CACHE_LIMIT_MB replaces it.
 _CACHE_LIMIT_BYTES = 2 << 30
 # Guard process-global MLX cache limit and peak memory accounting across threads.
 _MLX_EXECUTION_LOCK = RLock()
-
-
-@contextmanager
-def _bounded_cache_limit(mx: MlxRuntime) -> Generator[None]:
-    """Cap MLX's reusable buffer cache during generation, keeping any lower caller limit."""
-    with _MLX_EXECUTION_LOCK:
-        previous = mx.set_cache_limit(_CACHE_LIMIT_BYTES)
-        try:
-            if previous < _CACHE_LIMIT_BYTES:
-                mx.set_cache_limit(previous)
-            yield
-        finally:
-            mx.set_cache_limit(previous)
 
 
 def _load_assets(model_dir: Path) -> Processor:
@@ -554,7 +541,7 @@ def write_report(
     with _MLX_EXECUTION_LOCK:
         started = perf_counter()
         mx.reset_peak_memory()
-        with _bounded_cache_limit(mx):
+        with bounded_cache_limit(mx, _CACHE_LIMIT_BYTES):
             model = _load_model(
                 model_dir,
                 precision=native_profile,
@@ -963,7 +950,7 @@ class CTSession:
             with _MLX_EXECUTION_LOCK:
                 started = perf_counter()
                 mx.reset_peak_memory()
-                with _bounded_cache_limit(mx):
+                with bounded_cache_limit(mx, _CACHE_LIMIT_BYTES):
                     processor, model, ct = self._encode(source, anatomy_region)
                     constraint = None
                     if choices is not None:

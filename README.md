@@ -16,7 +16,7 @@ Generate reports and answer questions about 3D chest and abdominal CT scans.
 
 <sub>Report generated for a [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/mlx-reason-ct/) · [Weights](https://huggingface.co/MedMLX/MLX-Reason-CT) · [Original model](https://huggingface.co/nvidia/NV-Reason-CT)
+[Model guide](https://medmlx.org/models/mlx-reason-ct/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/MLX-Reason-CT) · [Original model](https://huggingface.co/nvidia/NV-Reason-CT)
 
 </div>
 
@@ -148,8 +148,9 @@ Decoding is greedy.
 `run` and `load_model` take `quantize` and `kv_cache_dtype` (`--quantize` and
 `--kv-cache-dtype` on the command line); both require `precision="fast-bf16"` and are off by
 default. Quantization stores the language decoder's linear weights as MLX affine
-integers in groups of 64. The vision encoder, embeddings, norms and recurrent decay gates
-keep their precision.
+integers in groups of 64. `8bit` also stores the tied token embeddings this way. The
+vision encoder, norms and recurrent decay gates keep their precision, as do the
+embeddings under `4bit`.
 
 | Option | Values | Effect |
 | --- | --- | --- |
@@ -158,11 +159,12 @@ keep their precision.
 
 | `quantize` | Peak MLX memory | Greedy tokens against `none` | Largest first-step logit difference |
 | --- | ---: | --- | ---: |
-| `none` | 11.26 GB | Reference | 0 |
-| `8bit` | 7.51 GB | Same 32 | 0.51 |
-| `4bit` | 5.73 GB | Same 32 | 3.55 |
+| `none` | 11.13 GB | Reference | 0 |
+| `8bit` | 7.00 GB | Same 433 | 0.51 |
+| `4bit` | 5.81 GB | Same 35 | 3.55 |
 
-Measured on an abdominal CT (HCC_063) over the first 32 greedy tokens.
+Measured on an abdominal CT (HCC_063) over the full greedy report. The token column
+counts the leading tokens that match the 433-token `none` report.
 
 ### Several questions or several CTs
 
@@ -306,18 +308,12 @@ print(answer["details"]["report"])  # "The liver volume is 1452.9 ml."
 
 ## Use with MedMLX
 
-Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-reason-ct` from an MCP client. Weights download on first use.
+Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-reason-ct` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[generate,mcp]"
-MEDMLX="$(uv tool dir --bin --color never)/medmlx"
-mkdir -p "$HOME/medmlx-work"
-claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
+uv tool install --python 3.13 "medmlx[all,mcp]"
+medmlx describe mlx-reason-ct
 ```
-
-For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe mlx-reason-ct`.
-
-> **For AI agents:** prefer the MedMLX MCP tools (`list_models`, `describe_model`, `model_readiness`, `run_model`, `get_job`) over writing Python against this package.
 
 ## License
 
