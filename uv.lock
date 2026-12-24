@@ -115,7 +115,7 @@ wheels = [
 
 [[package]]
 name = "huggingface-hub"
-version = "1.23.0"
+version = "1.33.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -128,9 +128,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/8f/999e4dda11c6187c78f090eac00895a47e11a0049308f07579bcb7aa3aa2/huggingface_hub-1.23.0.tar.gz", hash = "sha256:c04997fb8bbdace1e57b7703d30ed7678af51f70d00d241819ff411b92ae9a88", size = 919163, upload-time = "2026-07-09T14:49:32.315Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/25/2a/484d112c0d8fc5f665d7b65137ac9cdb2953c982391598c3597968a12ee7/huggingface_hub-1.33.0.tar.gz", hash = "sha256:367be21a201db9523eddf8aeac7048f2602c1b308691c97640d5e72ed188007e", size = 1043548, upload-time = "2026-09-24T09:49:29.971Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/ce/13b2ba57838b8db1e6bd033c1b21ce0b9f6153b87d4e4939f77074e41eb0/huggingface_hub-1.23.0-py3-none-any.whl", hash = "sha256:b1d604788f5adc7f0eb246e03e0ec19011ca06e38400218c347dccc3dffa64a2", size = 770336, upload-time = "2026-07-09T14:49:30.597Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/16/963096d224b80909432dc16561a615fd33d2d13beef3ce4c63fa25e40867/huggingface_hub-1.33.0-py3-none-any.whl", hash = "sha256:04e434b06e100eddbce9a6e817d72693a7884b10a79bd67ab48080d5c07eb899", size = 846435, upload-time = "2026-09-24T09:49:28.059Z" },
 ]
 
 [[package]]
@@ -208,13 +208,16 @@ wheels = [
 [[package]]
 name = "medmlx-core"
 version = "0.3.10"
-source = { git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=8432d13edfd154134b60619c7c6ec3488b26f691#8432d13edfd154134b60619c7c6ec3488b26f691" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "mlx" },
     { name = "numpy" },
     { name = "packaging" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/45/31/a68f02f1ff4b66950f9088992cc6dd357fecdc3fc97bef06d39800e8dbc7/medmlx_core-0.3.10.tar.gz", hash = "sha256:21e2022f49df3af69876d53419e649604f550715c738672565ab01636a3ee715", size = 184611, upload-time = "2026-12-24T02:53:20.208Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7e/8c/133ab563801dec807a5f4704de68aaa6038c5bff0e10873d0afeb74f5aff/medmlx_core-0.3.10-py3-none-any.whl", hash = "sha256:a367f9e35ba2dcd835de2466fd092a213b8cca9eab523f3554a0aecb2894856e", size = 209301, upload-time = "2026-12-24T02:53:19.053Z" },
 ]
 
 [package.optional-dependencies]
@@ -292,7 +295,7 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=1.23.0,<2" },
     { name = "jinja2", specifier = ">=3.1.6,<4" },
     { name = "llguidance", marker = "extra == 'tools'", specifier = ">=1.9.1,<2" },
-    { name = "medmlx-core", extras = ["nifti"], git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=8432d13edfd154134b60619c7c6ec3488b26f691" },
+    { name = "medmlx-core", extras = ["nifti"], specifier = ">=0.3.10,<0.4" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.5,<0.33" },
     { name = "nibabel", specifier = ">=5.4.2,<6" },
     { name = "numpy", specifier = ">=2.0,<3" },
