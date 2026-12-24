@@ -17,12 +17,21 @@ from mlx_reason_ct.ct_resample import resample_ct
 nib = cast(Nibabel, import_module("nibabel"))
 
 
+def real_reference(filename: str) -> Path:
+    """Locate a local recording, or name the command that makes it."""
+    default = Path(__file__).resolve().parents[1] / "work/real-reference"
+    path = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default))) / filename
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} is missing. Record it with scripts/record_ct_resampling_reference.py"
+        )
+    return path
+
+
 @pytest.mark.parametrize("case", [0, 1, 2, 3])
 def test_resampling_matches_original_float32_processor_grid(case: int) -> None:
     fixture = Path(__file__).parent / "fixtures/nv_reason_ct" / f"ct_resampling-{case}.npz"
-    default = Path(__file__).resolve().parents[1] / "work/real-reference"
-    directory = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default)))
-    with np.load(fixture) as config, np.load(directory / fixture.name) as data:
+    with np.load(fixture) as config, np.load(real_reference(fixture.name)) as data:
         expected = cast(np.ndarray, data["expected"])
         actual = resample_ct(
             cast(np.ndarray, data["values"]), cast(np.ndarray, config["mapping"]), expected.shape
@@ -32,9 +41,7 @@ def test_resampling_matches_original_float32_processor_grid(case: int) -> None:
 
 
 def test_oblique_anisotropic_resampling_obeys_geometry(tmp_path: Path) -> None:
-    default = Path(__file__).resolve().parents[1] / "work/real-reference"
-    directory = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default)))
-    with np.load(directory / "ct_resampling-0.npz") as data:
+    with np.load(real_reference("ct_resampling-0.npz")) as data:
         values = cast(np.ndarray, data["values"])
     angle = 0.17
     rotation = np.array(
