@@ -97,6 +97,9 @@ def test_bundle_rejects_corruption(tmp_path: Path, corruption: str) -> None:
             manifest["engine"] = "other"
         elif corruption == "dtype":
             manifest["dtype"] = "bfloat16"
+            manifest_path.write_text(json.dumps(manifest))
+            assert weights.read_manifest(bundle)["dtype"] == "bfloat16"
+            manifest["dtype"] = "float16"
         else:
             manifest["revision"] = "incorrect"
         manifest_path.write_text(json.dumps(manifest))

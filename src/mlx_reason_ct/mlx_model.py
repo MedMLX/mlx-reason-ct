@@ -610,8 +610,8 @@ class NativeModel:
 
     ``precision`` is a native profile name (``bfloat16_matmul`` or
     ``source_bfloat16``), not the public API name; see the module docstring.
-    Weights are loaded from the converted FP32 shards and stored as BF16, which
-    holds the source values exactly.
+    Weights are loaded from BF16 shards, or from FP32 shards that widen the same
+    values, and stored as BF16, which holds the source values exactly.
     """
 
     delta = gated_delta
@@ -625,10 +625,10 @@ class NativeModel:
         quantize: QuantizeMode = "none",
         kv_cache_dtype: KVCacheDtype | None = None,
     ) -> None:
-        """Load the generation config and FP32 shards, then store weights as BF16 or quantized.
+        """Load the generation config and weight shards, then store weights as BF16 or quantized.
 
         Rejects unknown native profile names, unsupported quantization combinations,
-        and cache tensors that are not FP32. ``quantize`` opts into native MLX affine
+        and shard tensors that are neither BF16 nor FP32. ``quantize`` opts into native MLX affine
         8-bit or 4-bit quantization (group size 64) for Qwen3.5 language decoder linear
         projections, and in 8-bit mode the tied ``embed_tokens`` matrix, while keeping the
         vision encoder, norms, convolutions, and recurrent decay gates in BF16/FP32.
@@ -720,7 +720,7 @@ class NativeModel:
     def restore_vision(self) -> None:
         """Reload the visual weights and constants that :meth:`release_vision` dropped.
 
-        Reads only the vision shard (0.59 GB FP32, kept as 0.29 GB BF16); the
+        Reads only the vision shard, kept as 0.29 GB of BF16; the
         decoder weights are left as they are. Does nothing while they are loaded.
         """
         if self._vision_available:
@@ -730,15 +730,15 @@ class NativeModel:
         self._vision_available = True
 
     def _read_shard(self, shard: str, *, evaluate: bool = True) -> dict[str, Array]:
-        """Read one FP32 shard of the bundle and return its tensors cast to BF16."""
+        """Read one BF16 or FP32 shard of the bundle and return its tensors as BF16."""
         loaded = cast("dict[str, Array]", mx.load(str(self._model_dir / "mlx" / shard)))
         for name, value in loaded.items():
-            if value.dtype != mx.float32:
-                raise InvalidInputError(f"Native cache must store FP32 tensors: {name}")
-            # Every learned weight is a widened BF16 value, so BF16 storage is
-            # lossless; FP32 arithmetic widens it again (see bf16_gemv).
+            if value.dtype not in (mx.bfloat16, mx.float32):
+                raise InvalidInputError(f"Weight shards must store BF16 or FP32 tensors: {name}")
+            # An FP32 shard holds widened BF16 values, so BF16 storage is lossless;
+            # FP32 arithmetic widens them again (see bf16_gemv).
             loaded[name] = value.astype(mx.bfloat16)
-        # Materialize per shard so the FP32 tensors are never all held at once.
+        # Materialize per shard so FP32 tensors are never all held at once.
         if evaluate and loaded:
             mx.eval(*loaded.values())
         return loaded

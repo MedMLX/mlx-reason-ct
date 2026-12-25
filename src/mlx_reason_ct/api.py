@@ -33,7 +33,7 @@ from mlx_reason_ct.errors import (
     ModelExecutionError,
 )
 from mlx_reason_ct.generation_state import PromptPrefix, cache_capacity
-from mlx_reason_ct.mlx_weights import ENGINE, REVISION, require_runtime_assets
+from mlx_reason_ct.mlx_weights import ENGINE, REVISION, WEIGHTS_ID, require_runtime_assets
 from mlx_reason_ct.processor_mlx import Processor, VolumePrompt, validate_tool_context
 from mlx_reason_ct.response import (
     ReportFiles,
@@ -76,7 +76,7 @@ def _load_assets(model_dir: Path) -> Processor:
             f"NV-Reason-CT model folder is missing or unreadable at {model_dir}: {error}",
             reason=f"invalid model folder {model_dir}",
             hint="Retry the model download, or pass a folder containing the tokenizer, "
-            "processor configuration and mlx/ FP32 shards.",
+            "processor configuration and mlx/ weight shards.",
         ) from error
 
 
@@ -98,7 +98,7 @@ def _load_model(
         )
     except (InvalidInputError, OSError, ValueError, KeyError, RuntimeError) as error:
         raise AssetNotReadyError(
-            f"Cannot load NV-Reason-CT FP32 tensors at {model_dir}: {error}",
+            f"Cannot load NV-Reason-CT weights at {model_dir}: {error}",
             hint="Verify the converted bundle with mlx-reason-ct verify --model-dir PATH.",
         ) from error
 
@@ -822,7 +822,7 @@ class CTSession:
             raise InvalidInputError('prefill_reuse must be "exact" or "fast"')
         if prefill_reuse == "fast" and precision != "fast-bf16":
             raise InvalidInputError('prefill_reuse="fast" requires precision="fast-bf16"')
-        self._model_dir = model_folder("mlx-reason-ct", weights_path)
+        self._model_dir = model_folder(WEIGHTS_ID, weights_path)
         self._precision = precision
         self._quantize: QuantizeMode = quantize
         self._kv_cache_dtype: KVCacheDtype | None = kv_cache_dtype

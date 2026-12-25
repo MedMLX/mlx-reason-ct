@@ -37,7 +37,7 @@ def main() -> int:
     """Run the selected download, verify, report or chat subcommand; return the exit status."""
     parser = argparse.ArgumentParser(prog="mlx-reason-ct", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    download = commands.add_parser("download", help="Download the FP32 bundle")
+    download = commands.add_parser("download", help="Download the weight bundle")
     download.add_argument(
         "--repo", default="MedMLX/MLX-Reason-CT", help="Hub repository (default: %(default)s)"
     )

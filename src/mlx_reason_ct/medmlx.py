@@ -17,6 +17,7 @@ from medmlx_core.files import PathLike
 from medmlx_core.weights import model_folder
 
 from mlx_reason_ct._payloads import JsonValue
+from mlx_reason_ct.mlx_weights import WEIGHTS_ID
 from mlx_reason_ct.response import ReportFiles
 
 if TYPE_CHECKING:
@@ -29,6 +30,7 @@ MODEL: ModelDeclaration = {
     "run": "mlx_reason_ct.medmlx:run",
     "validate_arguments": "mlx_reason_ct.medmlx:validate_arguments",
     "cohort": "mlx_reason_ct.medmlx:load_model",
+    "weights_from": {"weights_path": WEIGHTS_ID},
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "summary": "CT reporting and question answering with NV-Reason-CT on Metal; BF16 weights.",
     # Measured MLX peaks: 11.26 GB for fast-bf16 chest report (12.46 GB for
@@ -102,7 +104,7 @@ def run(
     ``config.json``, ``generation_config.json``, ``tokenizer.json``,
     ``chat_template.jinja``,
     ``image_processor_3d/preprocessor_config.json`` and ``mlx/`` with
-    35 FP32 ``.safetensors`` shards. Conversion receipts are not required. Writes
+    35 BF16 or FP32 ``.safetensors`` shards. Conversion receipts are not required. Writes
     ``report.txt``, ``model_response.json`` and ``run.json`` in ``output_dir``.
     A custom ``prompt`` asks a CT question; otherwise a structured report for
     ``anatomy_region`` (chest or abdomen) is requested. Pass ``anatomy_region=None``
@@ -134,7 +136,7 @@ def run(
         enable_thinking: Select the processor's thinking-enabled prompt template.
         max_new_tokens: Greedy generation limit, including EOS if produced; 1 to 8192.
         weights_path: Optional folder with tokenizer/configuration files and native
-            ``mlx/`` shards; omit to download and reuse the published FP32 bundle.
+            ``mlx/`` shards; omit to download and reuse the published bundle.
         output_dir: Directory for the report, response and run record.
         prompt: New question or instruction; None requests a structured regional report.
         anatomy_region: ``chest`` (default), ``abdomen``, or None for the source
@@ -190,7 +192,7 @@ def run(
     from mlx_reason_ct.api import ct_file, validate_generation_options
 
     image = ct_file(image_path)
-    # Check the options before the automatic download of the 17 GB bundle.
+    # Check the options before the automatic download of the 8.7 GB bundle.
     validate_generation_options(
         prompt, anatomy_region, enable_thinking, max_new_tokens, overwrite, precision, history,
         tools=tools, tool_history=tool_history, response_choices=response_choices,
@@ -198,7 +200,7 @@ def run(
     )
     files = ReportFiles(Path(output_dir).expanduser().resolve())
     files.require_writable(overwrite=overwrite)
-    weights = model_folder("mlx-reason-ct", weights_path)
+    weights = model_folder(WEIGHTS_ID, weights_path)
     try:
         from mlx_reason_ct.api import report_result, write_report
 

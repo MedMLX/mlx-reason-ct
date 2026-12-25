@@ -10,7 +10,7 @@ from typing import cast
 import numpy as np
 import pytest
 
-from mlx_reason_ct._native_types import Array
+from mlx_reason_ct._native_types import Array, Dtype
 from mlx_reason_ct.errors import InvalidInputError
 from mlx_reason_ct.mlx_model import DecoderCache, NativeModel, QuantizeMode
 from mlx_reason_ct.mlx_weights import SHARDS
@@ -336,6 +336,35 @@ def test_native_model_loads_and_quantizes_fp32_safetensors_shards(tmp_path: Path
 
     assert weight_sizes["4bit"] < weight_sizes["8bit"] < weight_sizes["none"]
     assert load_peaks["4bit"] < load_peaks["8bit"] < load_peaks["none"]
+
+
+def test_bf16_and_fp32_shards_load_the_same_weights(tmp_path: Path) -> None:
+    """BF16 shards load as stored, equal to FP32 shards of the same values; FP16 is refused."""
+    shard_dir = tmp_path / "mlx"
+    shard_dir.mkdir()
+    (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": [1]}))
+    rng = np.random.default_rng(7)
+    source = {
+        shard: mx.array(rng.standard_normal((8, 16), dtype=np.float32)).astype(mx.bfloat16)
+        for shard in SHARDS
+    }
+
+    def load(dtype: Dtype) -> dict[str, Array]:
+        for shard, value in source.items():
+            mx.save_safetensors(str(shard_dir / shard), {f"model.{shard}": value.astype(dtype)})
+        return NativeModel(tmp_path).weights
+
+    for weights in (load(mx.bfloat16), load(mx.float32)):
+        assert len(weights) == len(SHARDS)
+        for shard, value in source.items():
+            loaded = weights[f"model.{shard}"]
+            assert loaded.dtype == mx.bfloat16
+            np.testing.assert_array_equal(
+                np.asarray(loaded.astype(mx.float32), dtype=np.float32),
+                np.asarray(value.astype(mx.float32), dtype=np.float32),
+            )
+    with pytest.raises(InvalidInputError, match="BF16 or FP32"):
+        load(mx.float16)
 
 
 def _build_32_layer_quantized_model(*, bits: int, seed: int = 99) -> NativeModel:

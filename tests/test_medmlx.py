@@ -73,7 +73,7 @@ OPEN_TOOL = {
 def test_run_rejects_invalid_inputs_before_downloading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, object]
 ) -> None:
-    """Refuse each category of bad argument without starting the 17 GB download."""
+    """Refuse each category of bad argument without starting the 8.7 GB download."""
     image = tmp_path / "ct.nii.gz"
     image.write_bytes(b"unread")
     (tmp_path / "ct.png").write_bytes(b"unread")
@@ -93,6 +93,30 @@ def test_run_rejects_invalid_inputs_before_downloading(
     run = cast(Callable[..., object], medmlx.run)
     with pytest.raises(InvalidInputError):
         run(**arguments)
+
+
+def test_every_automatic_download_uses_the_bf16_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs, sessions and hub setup leave the FP32 entry to the releases that need it."""
+    image = tmp_path / "ct.nii.gz"
+    image.write_bytes(b"unread")
+    requested: list[str] = []
+
+    def download(model_id: str, **_options: object) -> Path:
+        requested.append(model_id)
+        return tmp_path
+
+    def generate(*_args: object, **_options: object) -> NoReturn:
+        raise InvalidInputError("stop after the weights are resolved")
+
+    monkeypatch.setattr(core_weights, "weights_dir", download)
+    monkeypatch.setattr(api, "write_report", generate)
+    with pytest.raises(InvalidInputError, match="stop after"):
+        medmlx.run(image_path=image, output_dir=tmp_path / "out")
+    medmlx.load_model()
+    assert requested == ["mlx-reason-ct-bf16"] * 2
+    assert medmlx.MODEL.get("weights_from") == {"weights_path": "mlx-reason-ct-bf16"}
 
 
 def test_run_returns_answer_fields_and_artifacts(

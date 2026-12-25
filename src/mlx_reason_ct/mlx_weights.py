@@ -9,8 +9,13 @@ from typing import cast
 from mlx_reason_ct._payloads import BundleManifest
 from mlx_reason_ct.errors import InvalidInputError
 
+#: The medmlx-core entry for the BF16 bundle. Releases up to 0.10.1 read only the
+#: FP32 bundle, under the "mlx-reason-ct" entry, so that entry must keep its commit.
+WEIGHTS_ID = "mlx-reason-ct-bf16"
 REVISION = "386b93e034983f6c1fc841a43833a1b6a0cd9c13"
 ENGINE = "nv_reason_ct_mlx.fp32.v1"
+#: Shard dtypes the loader accepts; both hold the same BF16 source values.
+DTYPES = ("bfloat16", "float32")
 MANIFEST = "mlx/manifest.json"
 #: The only shard holding ``model.vision3d.*`` tensors.
 VISION_SHARD = "vision.safetensors"
@@ -34,7 +39,7 @@ def require_runtime_assets(model_dir: Path) -> None:
     """Require actual processor files and native shards, without a conversion receipt.
 
     This checks file availability only. The processor parses its real configuration
-    and the native loader retains its FP32 dtype checks. Source identity is not
+    and the native loader checks shard dtypes. Source identity is not
     inferred from a sidecar, directory name, or conversion metadata.
     """
     for name in (*MODEL_FILES, *(f"mlx/{shard}" for shard in SHARDS)):
@@ -70,7 +75,7 @@ def read_manifest(model_dir: Path) -> BundleManifest:
     if (
         manifest.get("engine") != ENGINE
         or manifest.get("revision") != REVISION
-        or manifest.get("dtype") != "float32"
+        or manifest.get("dtype") not in DTYPES
     ):
         raise InvalidInputError("MLX-Reason-CT cache provenance differs from the pinned conversion")
     inventory = cast(object, manifest.get("shards", []))
