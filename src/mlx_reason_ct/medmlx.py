@@ -99,7 +99,7 @@ def run(
 ) -> dict[str, object]:
     """Generate a report from one scalar 3D HU NIfTI CT on Apple Silicon Metal.
 
-    Omit ``weights_path`` to download and reuse ``MedMLX/MLX-Reason-CT``.
+    Omit ``weights_path`` to download and reuse ``MedMLX/mlx-reason-ct-bf16``.
     An explicit ``weights_path`` selects a local bundle folder or offline conversion. It contains
     ``config.json``, ``generation_config.json``, ``tokenizer.json``,
     ``chat_template.jinja``,

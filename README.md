@@ -7,16 +7,16 @@ Generate reports and answer questions about 3D chest and abdominal CT scans.
 [![PyPI](https://img.shields.io/pypi/v/mlx-reason-ct)](https://pypi.org/project/mlx-reason-ct/)
 [![Python](https://img.shields.io/pypi/pyversions/mlx-reason-ct)](https://pypi.org/project/mlx-reason-ct/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-reason-ct.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-reason-ct/blob/v0.10.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-reason-ct/blob/v0.11.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/MLX-Reason-CT)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/mlx-reason-ct-bf16)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
 <a href="https://medmlx.org/models/mlx-reason-ct/"><img src="https://raw.githubusercontent.com/MedMLX/mlx-reason-ct/main/docs/example.png" alt="Axial and coronal chest CT beside the report MLX-Reason-CT generated for it" width="100%"></a>
 
 <sub>Report generated for a [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/mlx-reason-ct/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/MLX-Reason-CT) · [Original model](https://huggingface.co/nvidia/NV-Reason-CT)
+[Model guide](https://medmlx.org/models/mlx-reason-ct/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/mlx-reason-ct-bf16) · [Original model](https://huggingface.co/nvidia/NV-Reason-CT)
 
 </div>
 
@@ -26,14 +26,14 @@ Generate reports and answer questions about 3D chest and abdominal CT scans.
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `mlx-reason-ct` | 17.4 GB | 12.5 GB | A chest or abdomen report |
+| `mlx-reason-ct` | 8.7 GB | 12.5 GB | A chest or abdomen report |
 
 ## Install
 
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "mlx-reason-ct>=0.10.1"
+uv pip install "mlx-reason-ct>=0.11.0"
 ```
 
 ## Run
@@ -47,20 +47,20 @@ print(result["details"]["report"])
 
 Set `anatomy_region="abdomen"` for abdominal CT, or use `prompt` to ask a question.
 
-Weights download from `MedMLX/MLX-Reason-CT` on first use; `medmlx setup mlx-reason-ct`
+Weights download from `MedMLX/mlx-reason-ct-bf16` on first use; `medmlx setup mlx-reason-ct`
 downloads them ahead of time. For local weights, pass a folder with the converted
 runtime files and the `mlx/` shard layout as `weights_path`.
 
-- The bundle stores the weights as FP32 (17.4 GB on disk); they are held in memory as
-  their exact BF16 values.
+- The bundle holds NVIDIA's BF16 weights exactly (8.7 GB on disk). An FP32 bundle downloaded
+  for an earlier version still works as `weights_path`.
 - Allow memory beyond the MLX peak for preprocessing, macOS and other applications.
 - Crop whole-body scans to the chest or abdomen before running.
 
 ### Command line
 
 ```bash
-mlx-reason-ct download --repo MedMLX/MLX-Reason-CT \
-  --revision e76cd726e3b355e6d0fc6981810d35d89327d26e \
+mlx-reason-ct download --repo MedMLX/mlx-reason-ct-bf16 \
+  --revision dbaf3dd1eb289dfe3567ba263fd1b2ba2bb4642e \
   --model-dir models
 mlx-reason-ct verify --model-dir models
 mlx-reason-ct report --input ct.nii.gz --model-dir models --output-dir outputs \
@@ -139,9 +139,7 @@ files with `status: failed` and raises; raise `max_new_tokens` and retry.
 | `fast-bf16` (default) | BF16 matmuls with FP32 accumulation for the CT and prompt; FP32 arithmetic for generated tokens, the LM head, norms, recurrence, attention and caches |
 | `source-bf16` | NVIDIA's BF16 casts and cache boundaries, reproduced step by step; much slower |
 
-Both profiles use NVIDIA's BF16 weights unchanged. The published bundle stores them as
-FP32 without retraining.
-Decoding is greedy.
+Both profiles use NVIDIA's BF16 weights unchanged. Decoding is greedy.
 
 ### Quantization
 
@@ -189,7 +187,7 @@ with load_model() as session:
 `cache_chunk_size` and `prefill_reuse`;
 each `session.run` takes the other arguments of `run`, the CT included. The model loads on
 the first call. Each CT is encoded on its first call and kept for the calls about it that
-follow; a call about another CT reloads only the visual weights (0.59 GB of the 17 GB
+follow; a call about another CT reloads only the visual weights (0.29 GB of the 8.7 GB
 bundle), so every CT runs at the one-shot peak memory. `history` is a sequence of
 already-answered `(question, answer)` pairs, oldest first.
 
@@ -317,4 +315,4 @@ medmlx describe mlx-reason-ct
 
 ## License
 
-Port contributions: [Apache-2.0](https://github.com/MedMLX/mlx-reason-ct/blob/v0.10.1/LICENSE). NVIDIA model materials and weights: OpenMDW-1.1. See [third-party notices](https://github.com/MedMLX/mlx-reason-ct/blob/v0.10.1/THIRD_PARTY_NOTICES.md).
+Port contributions: [Apache-2.0](https://github.com/MedMLX/mlx-reason-ct/blob/v0.11.0/LICENSE). NVIDIA model materials and weights: OpenMDW-1.1. See [third-party notices](https://github.com/MedMLX/mlx-reason-ct/blob/v0.11.0/THIRD_PARTY_NOTICES.md).

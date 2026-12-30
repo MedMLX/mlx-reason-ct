@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from medmlx_core.files import publish
+from medmlx_core.weights import weights_repo
 
 from mlx_reason_ct._payloads import JsonValue
 from mlx_reason_ct.api import (
@@ -22,7 +23,7 @@ from mlx_reason_ct.api import (
     write_report,
 )
 from mlx_reason_ct.errors import InvalidInputError
-from mlx_reason_ct.mlx_weights import MANIFEST, RUNTIME_FILES, SHARDS, read_manifest
+from mlx_reason_ct.mlx_weights import MANIFEST, RUNTIME_FILES, SHARDS, WEIGHTS_ID, read_manifest
 from mlx_reason_ct.response import THINK_END, write_private_file
 
 if TYPE_CHECKING:
@@ -39,7 +40,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     download = commands.add_parser("download", help="Download the weight bundle")
     download.add_argument(
-        "--repo", default="MedMLX/MLX-Reason-CT", help="Hub repository (default: %(default)s)"
+        "--repo", default=weights_repo(WEIGHTS_ID), help="Hub repository (default: %(default)s)"
     )
     download.add_argument(
         "--revision", required=True, type=_commit, help="Pinned 40-character Hub commit"

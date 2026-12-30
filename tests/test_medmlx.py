@@ -1,6 +1,7 @@
 """run checks its arguments before any weight download."""
 
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import NoReturn, cast
@@ -9,7 +10,7 @@ import medmlx_core.weights as core_weights
 import pytest
 from medmlx_core.outputs import validate_outputs
 
-from mlx_reason_ct import api, medmlx
+from mlx_reason_ct import api, cli, medmlx
 from mlx_reason_ct.errors import InvalidInputError
 
 #: A tool whose required argument has no enum, so its calls cannot be enumerated.
@@ -117,6 +118,17 @@ def test_every_automatic_download_uses_the_bf16_entry(
     medmlx.load_model()
     assert requested == ["mlx-reason-ct-bf16"] * 2
     assert medmlx.MODEL.get("weights_from") == {"weights_path": "mlx-reason-ct-bf16"}
+
+    repos: list[str] = []
+
+    def fetch(repo: str, _revision: str, _model_dir: Path) -> None:
+        repos.append(repo)
+
+    monkeypatch.setattr(cli, "_download", fetch)
+    command = ["mlx-reason-ct", "download", "--revision", "0" * 40, "--model-dir", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", command)
+    assert cli.main() == 0
+    assert repos == ["MedMLX/mlx-reason-ct-bf16"]
 
 
 def test_run_returns_answer_fields_and_artifacts(

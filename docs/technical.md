@@ -14,7 +14,7 @@ change, with the measurements behind each. The
 
 ## Precision profiles
 
-NV-Reason-CT is a BF16 model. Both profiles hold NVIDIA's BF16 weights exactly. The published bundle stores them as FP32 only because it was converted that way.
+NV-Reason-CT is a BF16 model. Both profiles hold NVIDIA's BF16 weights exactly. The published bundle stores the same values (see [Measurements](#measurements)).
 
 | Profile | CT encoding and prompt | Generated tokens |
 | :--- | :--- | :--- |
@@ -43,6 +43,15 @@ Memory reduction against `e1023a4` (six alternating fresh-process rounds plus on
 | Peak process footprint | 22.13 GB | 13.76 GB | 0.621–0.622 |
 | `elapsed_s` | 12.99 s | 13.33 s | 1.002–1.050, inconclusive |
 | Wall time | 14.15 s | 14.41 s | 0.997–1.041, inconclusive |
+
+Storing the bundle as BF16 (0.11.0) halves the download and about halves the load time. The chest report is identical, with the same 208 tokens. Load times are medians of six paired runs.
+
+| Measurement | FP32 bundle | BF16 bundle |
+| :--- | ---: | ---: |
+| Size on disk | 17.4 GB | 8.7 GB |
+| Weight loading, first call in a process | 1.62 s | 0.87 s |
+| Weight loading, repeated call | 0.45 s | 0.19 s |
+| Peak MLX memory, full report | 11.26 GB | 11.26 GB |
 
 Other results:
 
@@ -93,7 +102,7 @@ A session keeps the decoder loaded from one CT to the next. A call about another
 CT first drops the kept CT's embeddings and prefill state. The prefill state must
 go: it is matched on prompt tokens alone, and every CT has the same placeholder
 tokens. The call then reloads the vision shard, the 378 `model.vision3d.*` tensors
-(0.59 GB FP32, held as BF16), encodes the new CT and releases the shard again.
+(0.29 GB), encodes the new CT and releases the shard again.
 
 Setup: two LUNA16 chest CTs, `nodule_01_25mm` and `nodule_03_20mm`, default chest report, `fast-bf16`, M5 Max, MLX 0.32.5. One-shot runs used a fresh process per CT. Sessions ran both CTs in one process, in both orders, directly and through MedMLX's cohort worker.
 
@@ -101,8 +110,8 @@ Setup: two LUNA16 chest CTs, `nodule_01_25mm` and `nodule_03_20mm`, default ches
 | :--- | ---: | ---: |
 | Peak MLX memory per case | 11.26 GB | 11.13 GB |
 | Peak process footprint | 13.44–13.55 GB | 13.41–13.53 GB |
-| Weights read per CT | 17.4 GB | 0.59 GB |
-| Weight loading, shards in the page cache | 0.55 s | 0.03 s |
+| Weights read per CT | 8.7 GB | 0.29 GB |
+| Weight loading, shards in the page cache (FP32 bundle) | 0.55 s | 0.03 s |
 
 - Embeddings encoded after a vision reload were bit-identical to a fresh model's,
   in both orders.
