@@ -19,6 +19,7 @@ from literal strings. Nothing here runs a tool.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import NoReturn, TypedDict, cast
@@ -62,11 +63,21 @@ def _reject_nonfinite(token: str) -> NoReturn:
     raise ValueError(f"Non-finite JSON constant: {token}")
 
 
+def _finite_float(token: str) -> float:
+    # Valid JSON exponents can overflow even when parse_constant rejects Infinity.
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    return value
+
+
 def _parse_value(text: str) -> JsonValue:
     # Only the complete scalar may use the template spelling. Keep JSON strict
     # inside arrays and objects and never rewrite the contents of strings.
     literal = {"True": "true", "False": "false", "None": "null"}.get(text.strip(), text)
-    return cast(JsonValue, json.loads(literal, parse_constant=_reject_nonfinite))
+    return cast(JsonValue, json.loads(
+        literal, parse_constant=_reject_nonfinite, parse_float=_finite_float,
+    ))
 
 
 def _enum_matches(value: JsonValue, choices: list[JsonValue]) -> bool:

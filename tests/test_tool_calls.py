@@ -27,6 +27,7 @@ TOOLS: list[dict[str, JsonValue]] = [
                 "properties": {
                     "organ": {"type": "string", "enum": ["liver", "left lung"]},
                     "margin_mm": {"type": "number"},
+                    "options": {"type": "object"},
                     "label": {"type": "string"},
                     "contrast": {"type": "boolean"},
                     "phase": {"type": "null"},
@@ -137,7 +138,7 @@ def test_required_tool_choice_offers_each_enumerated_call_in_native_syntax() -> 
     ]
 
 
-@pytest.mark.parametrize("bad_number", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("bad_number", ["NaN", "Infinity", "-Infinity", "1e309"])
 def test_numeric_parameters_reject_nonfinite_json_constants(bad_number: str) -> None:
     text = (
         "<tool_call>\n<function=segment_organ>\n"
@@ -163,6 +164,12 @@ def test_tool_scalars_accept_template_and_json_spellings(
     text = LIVER + f"<parameter={key}>\n{raw}\n</parameter>\n</function>\n</tool_call>"
     _, calls = parse_tool_calls(text, TOOLS)
     assert calls[0]["arguments"][key] == expected
+
+
+def test_nonfinite_nested_tool_argument_is_rejected() -> None:
+    text = LIVER + '<parameter=options>{"sizes":[0,-1e309]}</parameter></function></tool_call>'
+    with pytest.raises(ToolCallError, match="JSON object"):
+        parse_tool_calls(text, TOOLS)
 
 
 def test_enum_matching_separates_booleans_from_numbers_and_supports_untyped_enums() -> None:
