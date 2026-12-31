@@ -80,12 +80,17 @@ def _parse_value(text: str) -> JsonValue:
     ))
 
 
-def _enum_matches(value: JsonValue, choices: list[JsonValue]) -> bool:
-    """Compare JSON enum values without conflating Python bools with numbers."""
-    return any(
-        (type(value) is bool) == (type(choice) is bool) and choice == value
-        for choice in choices
-    )
+def _json_equal(value: JsonValue, choice: JsonValue) -> bool:
+    """Keep booleans distinct from numbers at every level of a JSON enum."""
+    if isinstance(value, dict) and isinstance(choice, dict):
+        return value.keys() == choice.keys() and all(
+            _json_equal(item, choice[key]) for key, item in value.items()
+        )
+    if isinstance(value, list) and isinstance(choice, list):
+        return len(value) == len(choice) and all(
+            _json_equal(item, other) for item, other in zip(value, choice, strict=True)
+        )
+    return (type(value) is bool) == (type(choice) is bool) and value == choice
 
 
 def _argument(tool: str, name: str, text: str, schema: Mapping[str, JsonValue]) -> JsonValue:
@@ -112,7 +117,7 @@ def _argument(tool: str, name: str, text: str, schema: Mapping[str, JsonValue]) 
                 parsed = text
             if not isinstance(parsed, str):
                 value = parsed
-        if not _enum_matches(value, choices):
+        if not any(_json_equal(value, choice) for choice in choices):
             raise ToolCallError(
                 f"{tool}: parameter {name} must be one of "
                 f"{json.dumps(choices, ensure_ascii=False, allow_nan=False)}"

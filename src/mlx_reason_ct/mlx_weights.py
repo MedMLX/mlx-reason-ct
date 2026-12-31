@@ -66,8 +66,8 @@ def read_manifest(model_dir: Path) -> BundleManifest:
     if not manifest_path.is_file():
         raise InvalidInputError(f"MLX-Reason-CT cache manifest missing: {MANIFEST}")
     try:
-        payload: object = json.loads(manifest_path.read_text())
-    except json.JSONDecodeError as error:
+        payload: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise InvalidInputError(f"MLX-Reason-CT cache manifest is not JSON: {error}") from error
     if not isinstance(payload, dict):
         raise InvalidInputError("MLX-Reason-CT cache manifest must be an object")
@@ -83,10 +83,10 @@ def read_manifest(model_dir: Path) -> BundleManifest:
         raise InvalidInputError("MLX-Reason-CT cache shard inventory must be a list or mapping")
     # The published bundle maps shard names to digests, which are not read; a
     # plain list of names is also accepted. Only the names are checked.
-    shards = list(cast(list[str] | dict[str, str], inventory))
-    if set(shards) != set(SHARDS):
+    shards = cast(list[object] | dict[str, object], inventory)
+    if len(shards) != len(SHARDS) or any(name not in shards for name in SHARDS):
         raise InvalidInputError("MLX-Reason-CT cache has an invalid shard inventory")
-    for name in shards:
+    for name in SHARDS:
         if not (model_dir / "mlx" / name).is_file():
             raise InvalidInputError(f"MLX-Reason-CT cache shard missing: {name}")
     return manifest

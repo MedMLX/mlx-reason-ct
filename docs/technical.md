@@ -11,6 +11,7 @@ change, with the measurements behind each. The
 | [Sessions](#sessions) | Follow-up questions drop from 1.99 s to 0.34 s (M5 Max) |
 | [Constrained answers](#constrained-answers) | `response_choices` and `tool_choice` decode 0–17 tokens per answer |
 | [Answers against ground truth](#answers-against-ground-truth) | Tool selection depends on declaration order and wording |
+| [Run the checks](#run-the-checks) | Test the parser and weight manifests without downloading the model |
 
 ## Precision profiles
 
@@ -57,8 +58,8 @@ Other results:
 
 - The two profiles generated the same 208 tokens and the same `report.txt`.
 - An abdominal report (`anatomy_region="abdomen"`, whole-body CT, 321 tokens)
-  peaked at 12.19 GB, the same as the chest report: every scan is resampled to
-  one 192³ grid, so the peak does not grow with the input.
+  peaked at 12.19 GB, matching the earlier chest measurement. Both scans reached
+  the model on a 192³ grid. Host memory during preprocessing can vary with scan size.
 - The source-exact `source-bf16` profile peaked at 12.46 GB; a three-token answer
   took 419 s, almost all of it in its emulated prefill.
 - Generation runs at about 24 ms per token at this context in both profiles,
@@ -199,8 +200,8 @@ Greedy decoding, thinking off, `fast-bf16`, exact session mode. Chest: 10
 LUNA16 CTs, 6 with a consensus nodule of 10–25 mm and 4 with no consensus nodule
 of 3 mm or more. Abdomen: 6 HCC-TACE-Seg patients with a segmented liver tumour
 (4–1,608 ml), each as a contrast-enhanced and an unenhanced series (liver
-43–59 HU). The counts are too small for accuracy estimates; they show where the
-answers can be relied on.
+43–59 HU). These counts describe the observed outputs on a small sample.
+They do not establish clinical accuracy or performance on other scans.
 
 | Question or output | With the finding | Without it |
 | :--- | ---: | ---: |
@@ -273,3 +274,26 @@ nodule" raised that to 5 of 6. With an empty detection result it reported no
 nodule or a diameter of zero in 4 of 4. With thinking enabled it declined to
 answer from a tool result in the one conversation tried, so keep thinking off
 in tool turns.
+
+## Run the checks
+
+From the repository root on an Apple Silicon Mac, use the locked dependencies
+and run the parser and bundle tests first. These use synthetic inputs and
+require neither the model weights nor a CT scan.
+
+```sh
+uv sync --locked --extra tools
+uv run --locked --extra tools pytest -q tests/test_tool_calls.py tests/test_weights.py
+```
+
+The full suite also exercises Metal kernels and CT resampling. Set
+`MEDMLX_TEST_CT` to your local HCC_063 NIfTI scan and `MEDMLX_TEST_REFERENCES`
+to the directory containing `ct_resampling-0.npz` through `ct_resampling-3.npz`.
+The default reference directory is `work/real-reference`. The
+[reference recorder](https://github.com/MedMLX/mlx-reason-ct/blob/main/scripts/record_ct_resampling_reference.py)
+lists the required PyTorch, MONAI and NumPy versions for a separate reference
+environment. Keep the scan and generated reference data out of Git.
+
+```sh
+uv run --locked --extra tools pytest -q
+```

@@ -2,7 +2,7 @@
 
 # MLX-Reason-CT
 
-Generate reports and answer questions about 3D chest and abdominal CT scans.
+Generate reports and answer questions about 3D chest and abdominal CT scans on Apple Silicon.
 
 [![PyPI](https://img.shields.io/pypi/v/mlx-reason-ct)](https://pypi.org/project/mlx-reason-ct/)
 [![Python](https://img.shields.io/pypi/pyversions/mlx-reason-ct)](https://pypi.org/project/mlx-reason-ct/)
@@ -22,13 +22,16 @@ Generate reports and answer questions about 3D chest and abdominal CT scans.
 
 | Input | Output |
 | :--- | :--- |
-| 3D CT · NIfTI | Reports and CT question answering |
+| 3D chest or abdominal CT · NIfTI | Draft report or answer, generation metrics and run record |
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `mlx-reason-ct` | 8.7 GB | 12.5 GB | A chest or abdomen report |
+| `mlx-reason-ct` | 8.7 GB | 11.26 GB | Apple M5 Max, LUNA16 chest CT, `fast-bf16` report |
 
 ## Install
+
+Use Python 3.13 or 3.14 on a Mac with Apple Silicon and Metal. These commands use
+[uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 ```bash
 uv venv --python 3.13
@@ -38,6 +41,10 @@ uv pip install "mlx-reason-ct>=0.11.0"
 
 ## Run
 
+Replace `ct.nii.gz` with a 3D chest CT in Hounsfield units (`.nii` or `.nii.gz`).
+Crop whole-body scans to the region of interest first. The first run downloads and caches
+[the BF16 weights](https://huggingface.co/MedMLX/mlx-reason-ct-bf16).
+
 ```python
 from mlx_reason_ct import run
 
@@ -45,35 +52,43 @@ result = run(image_path="ct.nii.gz", output_dir="outputs")
 print(result["details"]["report"])
 ```
 
-Set `anatomy_region="abdomen"` for abdominal CT, or use `prompt` to ask a question.
+Read the draft in `outputs/report.txt`. The same folder contains
+[`model_response.json` and `run.json`](#inputs-and-outputs). The model is for
+research. Review every generated report against the scan.
 
-Weights download from `MedMLX/mlx-reason-ct-bf16` on first use; `medmlx setup mlx-reason-ct`
-downloads them ahead of time. For local weights, pass a folder with the converted
-runtime files and the `mlx/` shard layout as `weights_path`.
-
-- The bundle holds NVIDIA's BF16 weights exactly (8.7 GB on disk). An FP32 bundle downloaded
-  for an earlier version still works as `weights_path`.
-- Allow memory beyond the MLX peak for preprocessing, macOS and other applications.
-- Crop whole-body scans to the chest or abdomen before running.
+- For abdominal CT, set `anatomy_region="abdomen"`. Pass `prompt` to ask a question
+  instead of requesting a structured report.
+- The peak above covers MLX memory. A separate `source-bf16` run peaked at
+  12.46 GB. Leave room for preprocessing, macOS and other applications. See the [measurements](https://github.com/MedMLX/mlx-reason-ct/blob/main/docs/technical.md#measurements).
+- To reuse a local bundle, pass `weights_path` pointing to the folder containing
+  the runtime files and the `mlx/` shards. Older FP32 bundles also work.
 
 ### Command line
+
+For offline use, download and verify a local bundle before running `report` or
+`chat`. The standalone CLI uses the directory you choose, separate from Python's
+automatic cache. To share this download with Python, pass `weights_path="models"`.
 
 ```bash
 mlx-reason-ct download --repo MedMLX/mlx-reason-ct-bf16 \
   --revision dbaf3dd1eb289dfe3567ba263fd1b2ba2bb4642e \
   --model-dir models
 mlx-reason-ct verify --model-dir models
-mlx-reason-ct report --input ct.nii.gz --model-dir models --output-dir outputs \
+mlx-reason-ct report --input ct.nii.gz --model-dir models --output-dir outputs/cli-report \
   --anatomy-region chest --prompt "What imaging modality is shown? Answer briefly."
-mlx-reason-ct chat --input ct.nii.gz --model-dir models --output-dir conversation
+mlx-reason-ct chat --input ct.nii.gz --model-dir models --output-dir outputs/conversation
 ```
 
-`verify` checks the manifest metadata and that the runtime files and all 35 shards are
-present; it does not read their contents. `chat` keeps the model loaded and answers each
-line you type about the same CT, printing the answer as it is generated and passing the
-earlier turns as history; turn *N* is written to `turn-NNN` under the output folder.
-`report` prints the `run.json` record and writes the answer to `report.txt` in the output
-folder; it takes:
+`verify` checks the manifest metadata and the presence of the runtime files and
+all 35 shards. It does not check shard contents.
+
+`chat` keeps the model loaded and streams each answer. It saves each turn in a
+separate folder, starting at `outputs/conversation/turn-001`. Press Enter on an empty line
+to finish.
+
+`report` prints the run record and saves the answer in `outputs/cli-report/report.txt`.
+Omit `--prompt` to generate a structured report. The following options apply to
+`report`.
 
 | Option | Meaning |
 | :--- | :--- |
@@ -122,8 +137,10 @@ and returns `outputs` by role as absolute paths, an `artifacts` entry for each, 
 | `labels` | The finding labels a report or analysis ends with (`<answer> Lung nodule, Emphysema </answer>`), as a list |
 | `tool_calls` | With `tools`: the requested calls as `{"name", "arguments"}`, empty for a prose answer |
 
-Existing outputs need `overwrite=True`. An empty or truncated response keeps the partial
-files with `status: failed` and raises; raise `max_new_tokens` and retry.
+Choose a new output directory for each run or pass `overwrite=True` to replace
+existing files. If the model returns an empty or truncated answer, the package
+keeps the partial files, records `status: failed` and raises `ModelExecutionError`.
+For a truncated answer, increase `max_new_tokens` before retrying.
 
 | Error | Raised when |
 | :--- | :--- |
@@ -143,9 +160,11 @@ Both profiles use NVIDIA's BF16 weights unchanged. Decoding is greedy.
 
 ### Quantization
 
-`run` and `load_model` take `quantize` and `kv_cache_dtype` (`--quantize` and
-`--kv-cache-dtype` on the command line); both require `precision="fast-bf16"` and are off by
-default. Quantization stores the language decoder's linear weights as MLX affine
+`run` and `load_model` accept `quantize` and `kv_cache_dtype` (`--quantize` and
+`--kv-cache-dtype` on the command line). Weight quantization requires
+`precision="fast-bf16"`. The `source-bf16` profile always uses a BF16 cache.
+
+Quantization stores the language decoder's linear weights as MLX affine
 integers in groups of 64. `8bit` also stores the tied token embeddings this way. The
 vision encoder, norms and recurrent decay gates keep their precision, as do the
 embeddings under `4bit`.
@@ -153,7 +172,7 @@ embeddings under `4bit`.
 | Option | Values | Effect |
 | --- | --- | --- |
 | `quantize` | `"none"` (default), `"8bit"`, `"4bit"` | Lowers peak memory; the logits change |
-| `kv_cache_dtype` | `None` (default), `"float32"`, `"bfloat16"` | Storage dtype of the full-attention KV cache; `None` gives `bfloat16` when quantized and `float32` otherwise |
+| `kv_cache_dtype` | `None` (default), `"float32"`, `"bfloat16"` | Defaults to `bfloat16` with quantized weights or `source-bf16`, and `float32` otherwise |
 
 | `quantize` | Peak MLX memory | Greedy tokens against `none` | Largest first-step logit difference |
 | --- | ---: | --- | ---: |
@@ -166,21 +185,24 @@ counts the leading tokens that match the 433-token `none` report.
 
 ### Several questions or several CTs
 
+Use one session for a report and a follow-up question about `abdomen.nii.gz`.
+The last call starts a new conversation about a different scan, `ct.nii.gz`.
+
 ```python
 from mlx_reason_ct import load_model
 
-ct = {"image_path": "ct.nii.gz", "anatomy_region": "abdomen"}
+ct = {"image_path": "abdomen.nii.gz", "anatomy_region": "abdomen"}
 with load_model() as session:
-    first = session.run(**ct, output_dir="out/first")
+    first = session.run(**ct, output_dir="outputs/first")
     question = "Describe the liver findings."
     followup = session.run(
         **ct,
-        output_dir="out/followup",
+        output_dir="outputs/followup",
         prompt=question,
         history=[("Write a structured abdominal CT report.", first["details"]["report"])],
     )
-    for case in ["case1", "case2"]:
-        session.run(image_path=f"{case}.nii.gz", output_dir=f"out/{case}")
+    print(followup["details"]["report"])
+    chest = session.run(image_path="ct.nii.gz", output_dir="outputs/chest")
 ```
 
 `load_model` takes `weights_path`, `precision`, `quantize`, `kv_cache_dtype`,
@@ -207,77 +229,84 @@ already-answered `(question, answer)` pairs, oldest first.
   give the measurements. Changing `tools` between calls rebuilds that state once.
 - KV caches grow in 256-token chunks (`cache_chunk_size=0` concatenates).
 
-**Choosing among fixed answers.** `response_choices` restricts the answer to one of the
-strings you pass (install the `tools` extra: `uv pip install "mlx-reason-ct[tools]"`). The
-model still chooses with its own logits, and the result reports how it weighed them:
+### Choosing among fixed answers
+
+Install the `tools` extra for this example and the tool conversation below.
+
+```bash
+uv pip install "mlx-reason-ct[tools]>=0.11.0"
+```
+
+`response_choices` restricts the answer to one of the strings you supply.
 
 ```python
-answer = session.run(
-    **ct,
-    output_dir="out/effusion",
+from mlx_reason_ct import run
+
+answer = run(
+    image_path="ct.nii.gz",
+    output_dir="outputs/effusion",
     prompt="Is a pleural effusion present in this CT? Answer only Yes or No.",
     response_choices=["Yes", "No"],
 )
-answer["details"]["report"]  # "No"
-answer["details"]["generation"]["choice_probabilities"]  # {"Yes": 0.0004, "No": 0.9996}
+print(answer["details"]["report"])
+print(answer["details"]["generation"]["choice_probabilities"])
 ```
 
-`choice_probabilities` is present when the model's first decision settles the choice, as it
-does for `Yes`/`No`; `choice_probability`, the probability of the selected choice, always is.
+The generation record includes `choice_probability` for the selected token path.
+It also includes `choice_probabilities` when the first decision determines the
+answer, as it does for `Yes` and `No`. These scores describe how the model chose
+among the permitted answers. They do not estimate disease risk.
 
 ### Tool conversations
 
-Declare your tools as function schemas, let the model pick the call, run it yourself and
-hand the result back. This package never executes a tool.
+The model can request a function call. Your application decides whether to run
+it and sends the result back. This example reads the input dimensions directly
+from the NIfTI header and prints them alongside the model's answer.
 
 ```python
 import json
 
+import nibabel as nib
 from mlx_reason_ct import load_model
 
 tools = [
     {
         "type": "function",
         "function": {
-            "name": "segment_organ",
-            "description": "Segment one organ and measure its volume in milliliters.",
-            "parameters": {
-                "type": "object",
-                "properties": {"organ": {"type": "string", "enum": ["liver", "spleen"]}},
-                "required": ["organ"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "measure_liver_lesions",
-            "description": "Detect focal liver lesions and measure their largest diameter.",
+            "name": "scan_shape",
+            "description": "Read the three dimensions of the input CT in voxels.",
             "parameters": {"type": "object", "properties": {}},
         },
-    },
+    }
 ]
-question = "What is the volume of the liver?"
-ct = {"image_path": "ct.nii.gz", "anatomy_region": "abdomen"}
+question = "What are the dimensions of the original CT in voxels?"
+image_path = "ct.nii.gz"
 
 with load_model() as session:
     request = session.run(
-        **ct, output_dir="out/request", prompt=question, tools=tools, tool_choice="required"
+        image_path=image_path,
+        output_dir="outputs/request",
+        prompt=question,
+        tools=tools,
+        tool_choice="required",
     )
-    call = request["details"]["tool_calls"][0]
-    # {"name": "segment_organ", "arguments": {"organ": "liver"}}
-    result = my_tools[call["name"]](**call["arguments"])  # your code runs the tool
+    details = request["details"]
+    if details["tool_calls"] != [{"name": "scan_shape", "arguments": {}}]:
+        raise ValueError(details.get("tool_call_error", "Unexpected tool request"))
+
+    result = {"shape": [int(n) for n in nib.load(image_path).shape]}
     answer = session.run(
-        **ct,
-        output_dir="out/answer",
+        image_path=image_path,
+        output_dir="outputs/answer",
         prompt=question,
         tools=tools,
         tool_history=[
-            {"role": "assistant", "content": request["details"]["report"]},
+            {"role": "assistant", "content": details["report"]},
             {"role": "tool", "content": json.dumps(result)},
         ],
     )
-print(answer["details"]["report"])  # "The liver volume is 1452.9 ml."
+print(result)
+print(answer["details"]["report"])
 ```
 
 | Argument | Meaning |
@@ -308,9 +337,19 @@ print(answer["details"]["report"])  # "The liver volume is 1452.9 ml."
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `mlx-reason-ct` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `generate` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[generate,mcp]>=0.17.0"
+medmlx doctor mlx-reason-ct
 medmlx describe mlx-reason-ct
+```
+
+Read the generated draft in `outputs/hub-report/report.txt`. Use a chest CT in Hounsfield units for this example.
+
+```sh
+medmlx run mlx-reason-ct image_path=ct.nii.gz output_dir=outputs/hub-report
 ```
 
 ## License

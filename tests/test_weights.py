@@ -63,6 +63,9 @@ def make_bundle(directory: Path) -> Path:
         "shard",
         "inventory",
         "mapping-inventory",
+        "duplicate-shard",
+        "nested-shard",
+        "invalid-utf8",
         "revision",
         "engine",
         "dtype",
@@ -81,12 +84,18 @@ def test_bundle_rejects_corruption(tmp_path: Path, corruption: str) -> None:
         manifest_path.unlink()
     elif corruption == "manifest-json":
         manifest_path.write_text("{")
+    elif corruption == "invalid-utf8":
+        manifest_path.write_bytes(b"\xff")
     elif corruption == "non-object":
         manifest_path.write_text("[1, 2, 3]")
     else:
         manifest = json.loads(manifest_path.read_text())
         if corruption == "inventory":
             manifest["shards"].remove("vision.safetensors")
+        elif corruption == "duplicate-shard":
+            manifest["shards"].append("vision.safetensors")
+        elif corruption == "nested-shard":
+            manifest["shards"][0] = ["vision.safetensors"]
         elif corruption == "mapping-inventory":
             shards = dict.fromkeys(weights.SHARDS, "unused")
             manifest["shards"] = shards

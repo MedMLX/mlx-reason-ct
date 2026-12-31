@@ -201,6 +201,30 @@ def test_enum_matching_separates_booleans_from_numbers_and_supports_untyped_enum
             )
 
 
+@pytest.mark.parametrize("invalid", ['{"levels":[true,0]}', '{"levels":[1,false]}'])
+def test_nested_enum_values_distinguish_booleans_from_numbers(invalid: str) -> None:
+    tools: list[dict[str, JsonValue]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "configure",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"options": {"type": "object", "enum": [{"levels": [1, 0]}]}},
+                },
+            },
+        }
+    ]
+    prefix = "<tool_call><function=configure><parameter=options>"
+    suffix = "</parameter></function></tool_call>"
+    with pytest.raises(ToolCallError, match="must be one of"):
+        parse_tool_calls(prefix + invalid + suffix, tools)
+
+    # JSON treats equivalent integer and float spellings as the same number.
+    _, calls = parse_tool_calls(prefix + '{"levels":[1.0,0]}' + suffix, tools)
+    assert calls[0]["arguments"]["options"] == {"levels": [1.0, 0]}
+
+
 def test_tool_call_choices_caps_combinatorial_enumeration() -> None:
     flags: dict[str, JsonValue] = {f"f{i}": {"type": "boolean"} for i in range(7)}
     wide_tools: list[dict[str, JsonValue]] = [
