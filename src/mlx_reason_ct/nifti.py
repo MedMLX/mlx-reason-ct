@@ -11,6 +11,10 @@ from mlx_reason_ct.errors import InvalidInputError
 
 type LoadedCT = tuple[FloatArray, Affine]
 
+# Spacing of float32 values just below 1. Rounding the sform and the quaternion
+# moves a stored quaternion component by at most this much.
+_QUATERNION_STEP = 2.0**-24
+
 
 def _forms_agree(volume: Volume[np.float32]) -> bool:
     """Compare physical grid corners, allowing for NIfTI quaternion encoding."""
@@ -25,13 +29,20 @@ def _forms_agree(volume: Volume[np.float32]) -> bool:
         return True
     # Near a half turn, float32 quaternion rounding can move a distant corner
     # by more than 0.1 mm. Compare the sform in the same encoding, but only
-    # for orthogonal axes because set_qform silently removes shear.
+    # for orthogonal axes because set_qform silently removes shear. Compare the
+    # stored quaternions: decoding maps different small angles to one rotation.
     axes = volume.sform[:3, :3]
     directions = axes / np.linalg.norm(axes, axis=0)
     if not np.allclose(directions.T @ directions, np.eye(3), rtol=0, atol=1e-6):
         return False
     encoded = volume.header.copy()
     encoded.set_qform(volume.sform, code=1)
+    for name in ("quatern_b", "quatern_c", "quatern_d"):
+        stored = volume.header[name]
+        if abs(float(stored) - float(encoded[name])) > _QUATERNION_STEP:
+            return False
+        encoded[name] = stored
+    # The rotations agree, so this compares spacing, handedness and origin.
     return matches(encoded.get_qform())
 
 

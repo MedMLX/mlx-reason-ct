@@ -37,6 +37,43 @@ def test_oblique_ct_allows_quaternion_roundoff_but_rejects_grid_drift(
         load_ct(path)
 
 
+def _save_forms(path: Path, qform_angle: float, sform_angle: float, spacing: float) -> None:
+    """Save a CT whose coded forms differ only by a rotation about the slice axis."""
+    def affine(angle: float) -> np.ndarray:
+        c, s = np.cos(angle), np.sin(angle)
+        result = np.eye(4)
+        rotation = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+        result[:3, :3] = rotation @ np.diag([-spacing, -spacing, 2.5])
+        return result
+
+    image = nib.Nifti1Image(np.zeros((512, 512, 2), dtype=np.int16), affine(sform_angle))
+    image.set_qform(affine(qform_angle), 1)
+    nib.save(image, path)
+
+
+@pytest.mark.parametrize("angle", [0.0012, -0.0012])
+def test_rotations_that_decode_alike_are_still_compared(tmp_path: Path, angle: float) -> None:
+    # Nibabel decodes both quaternions to the same matrix, 0.68 mm off at a corner.
+    path = tmp_path / "conflict.nii"
+    _save_forms(path, 0.0, angle, 0.782)
+    with pytest.raises(InvalidInputError, match="different spatial grids"):
+        load_ct(path)
+
+
+def test_opposite_small_rotations_conflict(tmp_path: Path) -> None:
+    path = tmp_path / "opposite.nii"
+    _save_forms(path, -0.0012, 0.0012, 0.782)
+    with pytest.raises(InvalidInputError, match="different spatial grids"):
+        load_ct(path)
+
+
+def test_matching_rotation_at_the_decoding_threshold_is_accepted(tmp_path: Path) -> None:
+    path = tmp_path / "threshold.nii"
+    _save_forms(path, 0.0012918707418145283, 0.0012918707418145283, 0.6)
+    values, _ = load_ct(path)
+    assert values.shape == (512, 512, 2)
+
+
 def test_qform_cannot_represent_a_sheared_sform(tmp_path: Path) -> None:
     affine = np.eye(4)
     affine[1, 0] = 0.01
