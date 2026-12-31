@@ -196,10 +196,10 @@ already-answered `(question, answer)` pairs, oldest first.
   new piece of text as it is generated. The pieces are the raw response, before the
   cleanup that gives `details["report"]`, so with thinking enabled they include the
   reasoning and `</think>`.
-- After its first call about a CT, a session decodes only the end of each prompt about it
-  and reuses the decoder state of the CT tokens before it, so later questions return much
-  sooner.
-  `prefill_reuse="exact"` (the default) reproduces the logits of a whole prefill.
+- With `precision="fast-bf16"`, later questions about the same CT reuse the decoder
+  state for earlier CT tokens. With `precision="source-bf16"`, the model processes
+  the full prompt on every call.
+  In `fast-bf16`, `prefill_reuse="exact"` (the default) reproduces the logits of a whole prefill.
   `prefill_reuse="fast"` decodes less again, with logits that differ at rounding level:
   use it for yes/no questions and tool calls, where it changed no answer in testing,
   rather than for free-text reports, whose wording can change. The
