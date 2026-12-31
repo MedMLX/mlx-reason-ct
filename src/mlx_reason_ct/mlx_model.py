@@ -621,7 +621,6 @@ class NativeModel:
         model_dir: Path,
         *,
         precision: str = "bfloat16_matmul",
-        ffn_output_policy: Literal["bounded", "concatenate"] = "bounded",
         quantize: QuantizeMode = "none",
         kv_cache_dtype: KVCacheDtype | None = None,
     ) -> None:
@@ -634,14 +633,10 @@ class NativeModel:
         vision encoder, norms, convolutions, and recurrent decay gates in BF16/FP32.
         ``kv_cache_dtype``
         selects FP32 or BF16 KV storage under ``bfloat16_matmul`` (defaulting to BF16
-        when quantized, FP32 otherwise). ``bounded`` fills one FFN residual destination;
-        ``concatenate`` retains all chunk outputs until concatenation for throughput
-        comparisons.
+        when quantized, FP32 otherwise).
         """
         if precision not in {"bfloat16_matmul", "source_bfloat16"}:
             raise InvalidInputError("Unsupported NV-Reason-CT precision profile")
-        if ffn_output_policy not in {"bounded", "concatenate"}:
-            raise InvalidInputError("ffn_output_policy must be bounded or concatenate")
         if quantize not in QUANTIZE_BITS:
             raise InvalidInputError("quantize must be none, 8bit, or 4bit")
         if quantize != "none" and precision != "bfloat16_matmul":
@@ -653,7 +648,7 @@ class NativeModel:
                 "precision='source-bf16' uses native BF16 KV caches; omit kv_cache_dtype "
                 "or choose bfloat16"
             )
-        self.ffn_output_policy = ffn_output_policy
+
         self.dtype: Dtype = mx.bfloat16
         self.precision: str = precision
         self.quantize: QuantizeMode = quantize
@@ -758,12 +753,7 @@ class NativeModel:
         self, x: Array, h: Array, rows: int, project: Callable[[Array], Array], *,
         scale: Array | None = None, offset: int = 0,
     ) -> Array:
-        """Fill a residual destination without retaining a full collection of FFN outputs.
-
-        Row sizes and projection arithmetic belong to the caller. ``concatenate``
-        retains the historical storage schedule for throughput comparisons; the
-        bounded policy evaluates each destination update before advancing.
-        """
+        """Fill a residual destination without retaining a full collection of FFN outputs."""
         if scale is not None and self.accumulate_float32:
             scale = scale.astype(mx.float32)
 
@@ -783,13 +773,6 @@ class NativeModel:
             (max(0, origin), min(origin + rows, h.shape[1]))
             for origin in range(first, h.shape[1], rows)
         ]
-        if self.ffn_output_policy == "concatenate":
-            parts: list[Array] = []
-            for start, stop in spans:
-                part = project(h[:, start:stop])
-                mx.eval(part)
-                parts.append(part)
-            return add(mx.concatenate(parts, axis=1), x)
         result: Array | None = None
         for start, stop in spans:
             part = project(h[:, start:stop])

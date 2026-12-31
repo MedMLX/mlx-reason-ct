@@ -161,8 +161,6 @@ def test_shared_tokens_are_emitted_without_logits_and_decoded_only_for_a_later_d
         "",
         np.array([[0, 0]]),
         np.zeros((3, 1, 2), dtype=np.int64),
-        np.ones((1, 2), dtype=np.int64),
-        np.array([[1, 0]]),
         0,
         0,
     )

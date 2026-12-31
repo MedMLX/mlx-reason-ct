@@ -18,6 +18,7 @@ from mlx_reason_ct._host_types import DecodeStreamContract, TokenizerContract, T
 from mlx_reason_ct._payloads import JsonValue
 from mlx_reason_ct.ct_crop import CTCrop, load_anatomy_ct
 from mlx_reason_ct.errors import InvalidInputError, InvalidPromptError
+from mlx_reason_ct.nifti import LoadedCT
 
 
 def validate_tool_context(
@@ -115,8 +116,6 @@ class VolumePrompt:
         input_ids: int64 token ids, shape ``(1, T)``.
         position_ids: int64 3D MRoPE indices, shape ``(3, 1, T)``, rows ordered
             as the visual grid axes (Z, Y, X of the cropped CT).
-        attention_mask: all-ones int64, shape ``(1, T)``.
-        mm_token_type_ids: int64, shape ``(1, T)``; 1 at image placeholders.
         rope_delta: ``max(position_ids) + 1 - T``; added to the cache offset to
             get the position of each newly generated token.
         image_start: index of the first image placeholder.
@@ -125,8 +124,6 @@ class VolumePrompt:
     text: str
     input_ids: np.ndarray
     position_ids: np.ndarray
-    attention_mask: np.ndarray
-    mm_token_type_ids: np.ndarray
     rope_delta: int
     image_start: int
 
@@ -242,9 +239,6 @@ class Processor:
         checkpoint's own template renders schemas and tool responses; model
         execution never dispatches a tool. Plain Q/A history is exclusive.
         """
-        declarations, tool_turns = validate_tool_context(tools, tool_history)
-        if declarations and history:
-            raise InvalidPromptError("tools and question/answer history are mutually exclusive")
         opening_question = history[0][0] if history else question
         messages: list[dict[str, object]] = [
             {
@@ -262,12 +256,12 @@ class Processor:
                 messages.append({"role": "user", "content": turn_question})
                 messages.append({"role": "assistant", "content": turn_answer})
             messages.append({"role": "user", "content": question})
-        messages.extend(tool_turns)
+        messages.extend(dict(turn) for turn in tool_history or ())
         text = self.template.render(
             messages=messages,
             add_generation_prompt=True,
             enable_thinking=enable_thinking,
-            tools=declarations,
+            tools=[dict(tool) for tool in tools or ()],
         )
         if text.count(self.image_token) != 1:
             raise InvalidPromptError("The prompt must contain exactly one CT image marker")
@@ -286,17 +280,15 @@ class Processor:
             text,
             ids[None],
             positions,
-            np.ones((1, len(ids)), dtype=np.int64),
-            (ids == self.image_id).astype(np.int64)[None],
             delta,
             start,
         )
 
-    def image(self, source: Path, region: str | None) -> tuple[np.ndarray, CTCrop]:
+    def image(self, source: Path | LoadedCT, region: str | None) -> tuple[np.ndarray, CTCrop]:
         """Load, resample and crop a NIfTI CT into the vision-encoder input.
 
         Args:
-            source: HU NIfTI volume.
+            source: HU NIfTI path or the result of ``load_ct``.
             region: ``"chest"``, ``"abdomen"`` or ``None`` for a plain centered crop.
 
         Returns:

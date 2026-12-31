@@ -21,7 +21,6 @@ def bare_native_model() -> Callable[..., NativeModel]:
 
     def build(precision: str = "bfloat16_matmul") -> NativeModel:
         model = object.__new__(NativeModel)
-        model.ffn_output_policy = "bounded"
         model.dtype = mx.bfloat16
         model.precision = precision
         model.quantize = "none"

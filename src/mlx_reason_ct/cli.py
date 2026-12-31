@@ -22,7 +22,7 @@ from mlx_reason_ct.api import (
     CTSession,
     write_report,
 )
-from mlx_reason_ct.errors import InvalidInputError
+from mlx_reason_ct.errors import InvalidInputError, ModelExecutionError
 from mlx_reason_ct.mlx_weights import MANIFEST, RUNTIME_FILES, SHARDS, WEIGHTS_ID, read_manifest
 from mlx_reason_ct.response import THINK_END, write_private_file
 
@@ -218,6 +218,7 @@ def _chat(args: argparse.Namespace) -> None:
     if interactive:
         print("Ask about the CT. An empty line or Ctrl-D ends the conversation.")
     history: list[tuple[str, str]] = []
+    turn = 0
     region = None if args.anatomy_region == "none" else args.anatomy_region
     with CTSession(
         weights_path=args.model_dir,
@@ -232,6 +233,7 @@ def _chat(args: argparse.Namespace) -> None:
             question = sys.stdin.readline().strip()
             if not question:
                 break
+            turn += 1
             response = printed = ""
 
             def show(piece: str, *, complete: bool = False) -> None:
@@ -247,7 +249,7 @@ def _chat(args: argparse.Namespace) -> None:
             try:
                 result = session.run(
                     image_path=args.input,
-                    output_dir=args.output_dir / f"turn-{len(history) + 1:03d}",
+                    output_dir=args.output_dir / f"turn-{turn:03d}",
                     prompt=question,
                     anatomy_region=region,
                     history=history,
@@ -256,6 +258,9 @@ def _chat(args: argparse.Namespace) -> None:
                     overwrite=args.overwrite,
                     on_text=show,
                 )
+            except ModelExecutionError as error:
+                print(f"Turn {turn} failed: {error}", file=sys.stderr)
+                continue
             finally:
                 # Also ends the line of a partial answer when generation fails.
                 show("", complete=True)

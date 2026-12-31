@@ -15,6 +15,39 @@ from mlx_reason_ct.nifti import load_ct
 nib = cast(Nibabel, import_module("nibabel"))
 
 
+@pytest.mark.parametrize("angle", [0.001, 0.002])
+def test_oblique_ct_allows_quaternion_roundoff_but_rejects_grid_drift(
+    tmp_path: Path, angle: float,
+) -> None:
+    c, s = np.cos(angle), np.sin(angle)
+    affine = np.eye(4)
+    affine[:3, :3] = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) @ np.diag([-0.782, -0.782, 2.5])
+    image = nib.Nifti1Image(np.zeros((512, 16, 2), dtype=np.int16), affine)
+    image.set_qform(affine, 1)
+    path = tmp_path / "oblique.nii"
+    nib.save(image, path)
+    _, actual = load_ct(path)
+    np.testing.assert_allclose(actual, affine, rtol=0, atol=1e-7)
+
+    # A small scale mismatch accumulates to half a millimeter across the scan.
+    affine[0, 0] -= 0.001
+    image.set_qform(affine, 1)
+    nib.save(image, path)
+    with pytest.raises(InvalidInputError, match="different spatial grids"):
+        load_ct(path)
+
+
+def test_qform_cannot_represent_a_sheared_sform(tmp_path: Path) -> None:
+    affine = np.eye(4)
+    affine[1, 0] = 0.01
+    image = nib.Nifti1Image(np.zeros((64, 64, 2), dtype=np.int16), affine)
+    image.set_qform(affine, 1)  # Nibabel removes shear from the quaternion.
+    path = tmp_path / "shear.nii"
+    nib.save(image, path)
+    with pytest.raises(InvalidInputError, match="different spatial grids"):
+        load_ct(path)
+
+
 def test_complex_voxels_are_not_silently_converted_to_hu(tmp_path: Path) -> None:
     path = tmp_path / "complex.nii"
     source = Path(

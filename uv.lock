@@ -12,10 +12,7 @@ required-markers = [
 ]
 
 [manifest]
-constraints = [
-    { name = "filelock", specifier = ">=4.2.1" },
-    { name = "setuptools", specifier = ">=84.1.0" },
-]
+constraints = [{ name = "filelock", specifier = ">=4.2.1" }]
 
 [[package]]
 name = "anyio"

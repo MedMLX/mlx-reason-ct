@@ -1,17 +1,23 @@
 """run checks its arguments before any weight download."""
 
+import io
 import json
 import sys
 from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import NoReturn, cast, get_type_hints
 
 import medmlx_core.weights as core_weights
+import numpy as np
 import pytest
 from medmlx_core.outputs import validate_outputs
 
 from mlx_reason_ct import api, cli, medmlx
-from mlx_reason_ct.errors import InvalidInputError
+from mlx_reason_ct._host_types import Nibabel
+from mlx_reason_ct.errors import InvalidInputError, ModelExecutionError
+
+nib = cast(Nibabel, import_module("nibabel"))
 
 #: A tool whose required argument has no enum, so its calls cannot be enumerated.
 OPEN_TOOL = {
@@ -28,10 +34,20 @@ OPEN_TOOL = {
 }
 
 
+@pytest.fixture
+def image(tmp_path: Path) -> Path:
+    image = tmp_path / "ct.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((2, 2, 2), dtype=np.int16), np.eye(4)), image)
+    return image
+
+
 @pytest.mark.parametrize(
     "options",
     [
         {"image_path": "ct.png"},
+        {"image_path": "corrupt.nii"},
+        {"image_path": "series.nii"},
+        {"image_path": "nonfinite.nii"},
         {"precision": "float16"},
         {"quantize": "3bit"},
         {"precision": "source-bf16", "quantize": "4bit"},
@@ -51,7 +67,7 @@ OPEN_TOOL = {
         {"tools": [OPEN_TOOL], "tool_choice": "auto"},
     ],
     ids=[
-        "suffix",
+        "suffix", "corrupt", "4d", "nonfinite",
         "choice",
         "quantize-choice",
         "quantize-source-bf16",
@@ -72,12 +88,13 @@ OPEN_TOOL = {
     ],
 )
 def test_run_rejects_invalid_inputs_before_downloading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, object]
+    tmp_path: Path, image: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, object]
 ) -> None:
     """Refuse each category of bad argument without starting the 8.7 GB download."""
-    image = tmp_path / "ct.nii.gz"
-    image.write_bytes(b"unread")
     (tmp_path / "ct.png").write_bytes(b"unread")
+    (tmp_path / "corrupt.nii").write_bytes(b"bad header")
+    nib.save(nib.Nifti1Image(np.zeros((2, 2, 2, 1)), np.eye(4)), tmp_path / "series.nii")
+    nib.save(nib.Nifti1Image(np.full((2, 2, 2), np.nan), np.eye(4)), tmp_path / "nonfinite.nii")
     (tmp_path / "existing").mkdir()
     (tmp_path / "existing/report.txt").write_text("keep")
 
@@ -96,23 +113,50 @@ def test_run_rejects_invalid_inputs_before_downloading(
         run(**arguments)
 
 
+def test_cohort_loader_exposes_the_session_for_case_validation() -> None:
+    assert get_type_hints(medmlx.load_model)["return"] is api.CTSession
+
+
+def test_chat_keeps_failed_turn_separate_from_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    turns: list[tuple[str, list[tuple[str, str]]]] = []
+
+    def answer(
+        self: api.CTSession, *, output_dir: Path, history: list[tuple[str, str]], **_: object,
+    ) -> dict[str, object]:
+        turns.append((output_dir.name, history.copy()))
+        if len(turns) == 2:
+            raise ModelExecutionError("truncated answer")
+        return {"details": {"report": "complete"}}
+
+    monkeypatch.setattr(api.CTSession, "run", answer)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("First?\nSecond?\nThird?\n"))
+    monkeypatch.setattr(sys, "argv", [
+        "mlx-reason-ct", "chat", "--input", "ct.nii", "--model-dir", str(tmp_path),
+        "--output-dir", str(tmp_path / "out"),
+    ])
+    cli.main()
+    assert "truncated answer" in capsys.readouterr().err
+    prior = [("First?", "complete")]
+    assert turns == [("turn-001", []), ("turn-002", prior), ("turn-003", prior)]
+
+
 def test_every_automatic_download_uses_the_bf16_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, image: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Runs, sessions and hub setup leave the FP32 entry to the releases that need it."""
-    image = tmp_path / "ct.nii.gz"
-    image.write_bytes(b"unread")
     requested: list[str] = []
 
     def download(model_id: str, **_options: object) -> Path:
         requested.append(model_id)
         return tmp_path
 
-    def generate(*_args: object, **_options: object) -> NoReturn:
+    def load_assets(_model_dir: Path) -> NoReturn:
         raise InvalidInputError("stop after the weights are resolved")
 
     monkeypatch.setattr(core_weights, "weights_dir", download)
-    monkeypatch.setattr(api, "write_report", generate)
+    monkeypatch.setattr(api, "_load_assets", load_assets)
     with pytest.raises(InvalidInputError, match="stop after"):
         medmlx.run(image_path=image, output_dir=tmp_path / "out")
     medmlx.load_model()
@@ -132,11 +176,9 @@ def test_every_automatic_download_uses_the_bf16_entry(
 
 
 def test_run_returns_answer_fields_and_artifacts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, image: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The result carries the written answer and describes all three files as reports."""
-    image = tmp_path / "ct.nii.gz"
-    image.write_bytes(b"unread")
     bundle = tmp_path / "bundle"
     bundle.mkdir()
     answer: dict[str, object] = {

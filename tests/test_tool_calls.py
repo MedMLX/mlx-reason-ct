@@ -28,6 +28,9 @@ TOOLS: list[dict[str, JsonValue]] = [
                     "organ": {"type": "string", "enum": ["liver", "left lung"]},
                     "margin_mm": {"type": "number"},
                     "label": {"type": "string"},
+                    "contrast": {"type": "boolean"},
+                    "phase": {"type": "null"},
+                    "flag": {"enum": [False, None]},
                 },
                 "required": ["organ"],
             },
@@ -144,6 +147,22 @@ def test_numeric_parameters_reject_nonfinite_json_constants(bad_number: str) -> 
     )
     with pytest.raises(ToolCallError, match="JSON number"):
         parse_tool_calls(text, TOOLS)
+
+
+@pytest.mark.parametrize(
+    ("key", "raw", "expected"),
+    [
+        ("contrast", "True", True), ("contrast", "False", False), ("contrast", "true", True),
+        ("phase", "None", None), ("phase", "null", None), ("flag", "False", False),
+        ("flag", "None", None), ("label", "None", "None"),
+    ],
+)
+def test_tool_scalars_accept_template_and_json_spellings(
+    key: str, raw: str, expected: object,
+) -> None:
+    text = LIVER + f"<parameter={key}>\n{raw}\n</parameter>\n</function>\n</tool_call>"
+    _, calls = parse_tool_calls(text, TOOLS)
+    assert calls[0]["arguments"][key] == expected
 
 
 def test_enum_matching_separates_booleans_from_numbers_and_supports_untyped_enums() -> None:

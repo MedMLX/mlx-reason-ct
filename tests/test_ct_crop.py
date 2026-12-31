@@ -11,10 +11,16 @@ import numpy as np
 import pytest
 
 from mlx_reason_ct._host_types import Nibabel
-from mlx_reason_ct.ct_crop import load_anatomy_ct
+from mlx_reason_ct.ct_crop import anatomy_crop, load_anatomy_ct
 from mlx_reason_ct.ct_resample import resample_ct
 
 nib = cast(Nibabel, import_module("nibabel"))
+
+
+def test_centered_crop_follows_monai_integer_centers() -> None:
+    """MONAI centers a 192-voxel crop at index 97 on a 194-voxel axis."""
+    values = np.empty((194, 195, 198), dtype=np.int8)
+    assert anatomy_crop(values, None, (192, 192, 192), spacing=(2, 2, 2)) == ((1, 1, 3), None)
 
 
 def real_reference(filename: str) -> Path:

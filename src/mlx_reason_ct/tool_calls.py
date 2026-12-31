@@ -11,9 +11,9 @@ the first call and nothing after the last::
     </function>
     </tool_call>
 
-Parameter values are raw text. The template writes strings as they are and every
-other JSON value with ``tojson``, so a value is read back by the type its tool
-schema declares. Nothing here runs a tool.
+Parameter values are raw text. The template renders boolean and null scalars
+with Python spelling and containers as JSON. The schema distinguishes scalars
+from literal strings. Nothing here runs a tool.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
     "integer": (int,),
     "number": (int, float),
     "boolean": (bool,),
+    "null": (type(None),),
     "array": (list,),
     "object": (dict,),
 }
@@ -61,6 +62,13 @@ def _reject_nonfinite(token: str) -> NoReturn:
     raise ValueError(f"Non-finite JSON constant: {token}")
 
 
+def _parse_value(text: str) -> JsonValue:
+    # Only the complete scalar may use the template spelling. Keep JSON strict
+    # inside arrays and objects and never rewrite the contents of strings.
+    literal = {"True": "true", "False": "false", "None": "null"}.get(text.strip(), text)
+    return cast(JsonValue, json.loads(literal, parse_constant=_reject_nonfinite))
+
+
 def _enum_matches(value: JsonValue, choices: list[JsonValue]) -> bool:
     """Compare JSON enum values without conflating Python bools with numbers."""
     return any(
@@ -75,7 +83,7 @@ def _argument(tool: str, name: str, text: str, schema: Mapping[str, JsonValue]) 
     value: JsonValue = text
     if isinstance(declared, str) and declared in _JSON_TYPES:
         try:
-            value = cast(JsonValue, json.loads(text, parse_constant=_reject_nonfinite))
+            value = _parse_value(text)
         except ValueError as error:
             raise ToolCallError(f"{tool}: parameter {name} must be a JSON {declared}") from error
         expected = _JSON_TYPES[declared]
@@ -88,7 +96,7 @@ def _argument(tool: str, name: str, text: str, schema: Mapping[str, JsonValue]) 
             isinstance(choice, str) and choice == text for choice in choices
         ):
             try:
-                parsed = cast(JsonValue, json.loads(text, parse_constant=_reject_nonfinite))
+                parsed = _parse_value(text)
             except ValueError:
                 parsed = text
             if not isinstance(parsed, str):
@@ -216,7 +224,7 @@ def tool_call_choices(
 
 
 def render_tool_call(name: str, arguments: Mapping[str, JsonValue] | None = None) -> str:
-    """Write one call in the checkpoint's native syntax, as its chat template does.
+    """Write one call in the checkpoint's native syntax using JSON scalars.
 
     Use it for ``response_choices`` that restrict a turn to specific calls, or to
     replay a call in ``tool_history``. Strings are written raw and other values as JSON.

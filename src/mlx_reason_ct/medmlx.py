@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
@@ -14,14 +14,11 @@ from medmlx_core.errors import (
     ModelExecutionError,
 )
 from medmlx_core.files import PathLike
-from medmlx_core.weights import model_folder
 
+from mlx_reason_ct import api
 from mlx_reason_ct._payloads import JsonValue
+from mlx_reason_ct.api import CTSession
 from mlx_reason_ct.mlx_weights import WEIGHTS_ID
-from mlx_reason_ct.response import ReportFiles
-
-if TYPE_CHECKING:
-    from mlx_reason_ct.api import CTSession
 
 MODEL: ModelDeclaration = {
     "id": "mlx-reason-ct",
@@ -69,9 +66,7 @@ def validate_arguments(
     **_: object,
 ) -> None:
     """Validate NV-Reason-CT generation options without reading files or weights."""
-    from mlx_reason_ct.api import validate_generation_options
-
-    validate_generation_options(
+    api.validate_generation_options(
         prompt, anatomy_region, enable_thinking, max_new_tokens, overwrite, precision, history,
         tools=tools, tool_history=tool_history, response_choices=response_choices,
         tool_choice=tool_choice, quantize=quantize, kv_cache_dtype=kv_cache_dtype,
@@ -189,25 +184,13 @@ def run(
         MissingDependencyError: an import fails or Metal is unavailable.
         ModelExecutionError: generation failed, or the response was empty or truncated.
     """
-    from mlx_reason_ct.api import ct_file, validate_generation_options
-
-    image = ct_file(image_path)
-    # Check the options before the automatic download of the 8.7 GB bundle.
-    validate_generation_options(
-        prompt, anatomy_region, enable_thinking, max_new_tokens, overwrite, precision, history,
-        tools=tools, tool_history=tool_history, response_choices=response_choices,
-        tool_choice=tool_choice, quantize=quantize, kv_cache_dtype=kv_cache_dtype,
-    )
-    files = ReportFiles(Path(output_dir).expanduser().resolve())
-    files.require_writable(overwrite=overwrite)
-    weights = model_folder(WEIGHTS_ID, weights_path)
+    image = api.ct_file(image_path)
+    directory = Path(output_dir).expanduser().resolve()
     try:
-        from mlx_reason_ct.api import report_result, write_report
-
-        record = write_report(
+        record = api.write_report(
             image,
-            files.directory,
-            model_dir=weights,
+            directory,
+            model_dir=weights_path,
             prompt=prompt,
             anatomy_region=anatomy_region,
             enable_thinking=enable_thinking,
@@ -232,7 +215,7 @@ def run(
         raise ModelExecutionError(
             f"NV-Reason-CT generation failed: {error}; check output permissions and Metal memory.",
         ) from error
-    return report_result(files.directory, record)
+    return api.report_result(directory, record)
 
 
 def load_model(
@@ -250,7 +233,7 @@ def load_model(
     returned session's ``run`` takes the other options of :func:`run`, the CT
     included. The model loads on the first call, and each CT is encoded on its first
     call and kept for the calls about it that follow. Its visual weights are then
-    released; a call about another CT reloads only those (0.59 GB of the 17 GB
+    released; a call about another CT reloads only those (0.29 GB of the 8.7 GB
     bundle), so every CT runs at the one-shot peak memory. ``cache_chunk_size``
     grows the KV cache in multiples of 256 tokens (0 concatenates).
 
@@ -264,8 +247,6 @@ def load_model(
     whole prompt. Close the session, or use it as a context manager, to release the
     model.
     """
-    from mlx_reason_ct.api import CTSession
-
     return CTSession(
         weights_path=weights_path,
         precision=precision,

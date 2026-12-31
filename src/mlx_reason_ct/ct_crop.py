@@ -19,9 +19,7 @@ from medmlx_core.transforms import spacing_grid as _core_spacing_grid
 
 from mlx_reason_ct._host_types import Ndimage, Nibabel
 from mlx_reason_ct.ct_resample import resample_ct
-from mlx_reason_ct.nifti import load_ct
-
-ndimage: Ndimage = cast(Ndimage, import_module("scipy.ndimage"))
+from mlx_reason_ct.nifti import LoadedCT, load_ct
 
 
 @dataclass(frozen=True)
@@ -128,6 +126,7 @@ def lung_air_bounds(
         clusters. ``None`` if there is no body, no enclosed air, or the selected
         air totals under 250 mL.
     """
+    ndimage = cast(Ndimage, import_module("scipy.ndimage"))
     # Enclosed air is what a per-axial-slice hole fill adds to the body mask.
     body = values > -500
     body_z = np.flatnonzero(body.any(axis=(0, 1)))
@@ -228,13 +227,10 @@ def anatomy_crop(
         raise ValueError("anatomy_region must be None, 'chest', or 'abdomen'")
     if any(n < r for n, r in zip(values.shape, roi, strict=True)):
         raise ValueError("Anatomy crop requires padding to at least the ROI size")
-    centers = [(values.shape[i] - 1) / 2 for i in range(3)]
     if region is None:
-        start = [
-            max(0, min(round(c - r / 2), n - r))
-            for c, r, n in zip(centers, roi, values.shape, strict=True)
-        ]
-        return tuple(start), None
+        # MONAI CenterSpatialCrop uses integer voxel centers on the padded grid.
+        return tuple(n // 2 - r // 2 for n, r in zip(values.shape, roi, strict=True)), None
+    centers = [(values.shape[i] - 1) / 2 for i in range(3)]
     lungs = lung_air_bounds(values, spacing=spacing)
     bounds = None
     if lungs is not None:
@@ -265,7 +261,7 @@ def anatomy_crop(
 
 
 def load_anatomy_ct(
-    path: Path,
+    path: Path | LoadedCT,
     region: str | None,
     *,
     spacing: tuple[float, float, float] = (2.0, 2.0, 2.0),
@@ -273,16 +269,16 @@ def load_anatomy_ct(
 ) -> CTCrop:
     """Read, orient, resample on Metal, air-pad and select a CT crop on CPU.
 
-    The volume is reoriented to LPS array axes, resampled to ``spacing`` (mm)
-    when its grid differs, padded with -1000 HU to at least ``roi``, and cropped
-    to ``roi`` voxels per ``(X, Y, Z)`` axis.
+    Accept a path or the result of ``load_ct``. Reorient to LPS array axes,
+    resample to ``spacing`` (mm) when the grid differs, pad with -1000 HU to
+    at least ``roi``, and crop to ``roi`` voxels per ``(X, Y, Z)`` axis.
 
     Raises:
         InvalidInputError: the NIfTI file is unusable (see ``load_ct``).
         ValueError: ``region`` is not ``None``, ``"chest"`` or ``"abdomen"``.
     """
     nib = cast(Nibabel, import_module("nibabel"))
-    values, source_affine = load_ct(path)
+    values, source_affine = load_ct(path) if isinstance(path, Path) else path
     transform = nib.orientations.ornt_transform(
         nib.orientations.io_orientation(source_affine),
         nib.orientations.axcodes2ornt("LPS"),

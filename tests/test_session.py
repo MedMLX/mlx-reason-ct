@@ -18,7 +18,7 @@ from mlx_reason_ct.errors import InvalidInputError, InvalidPromptError, ModelExe
 from mlx_reason_ct.generation_state import PromptPrefix
 from mlx_reason_ct.mlx_model import DecoderCache, NativeModel
 from mlx_reason_ct.mlx_weights import SHARDS
-from mlx_reason_ct.nifti import load_ct
+from mlx_reason_ct.nifti import LoadedCT, load_ct
 from mlx_reason_ct.processor_mlx import Processor, VolumePrompt, volume_positions
 from mlx_reason_ct.runtime import import_mlx
 
@@ -42,8 +42,8 @@ def write_ct(path: Path, *, changed: bool = False) -> None:
 class SmallProcessor:
     """Use real NIfTI input with a tiny deterministic tokenizer boundary."""
 
-    def image(self, source: Path, region: str | None) -> tuple[np.ndarray, CTCrop]:
-        values, affine = load_ct(source)
+    def image(self, source: Path | LoadedCT, region: str | None) -> tuple[np.ndarray, CTCrop]:
+        values, affine = load_ct(source) if isinstance(source, Path) else source
         crop = CTCrop(values, affine, affine, affine, values.shape, ((0, 0),) * 3, (0, 0, 0), None)
         return values[None, None], crop
 
@@ -55,14 +55,19 @@ class SmallProcessor:
             question,
             np.array([[0, 0]]),
             np.zeros((3, 1, 2), dtype=np.int64),
-            np.ones((1, 2), dtype=np.int64),
-            np.array([[1, 0]]),
             0,
             0,
         )
 
     def decode(self, tokens: list[int]) -> str:
         return "finding" if 0 in tokens else ""
+
+    def stream(self, on_text: Callable[[str], None]) -> Callable[[int], None]:
+        def emit(token: int) -> None:
+            if piece := self.decode([token]):
+                on_text(piece)
+
+        return emit
 
 
 class SmallModel:
@@ -169,17 +174,6 @@ def test_session_streams_the_response_as_decoded_text(
             max_new_tokens=2, on_text=pieces.append,
         )
     assert "".join(pieces) == cast(dict[str, object], result["details"])["report"] == "finding"
-
-    # A character split across tokens is delivered once, when its last byte arrives.
-    pieces.clear()
-
-    def decode(tokens: list[int]) -> str:
-        return bytes(tokens).decode(errors="replace")
-
-    on_token = api.text_stream(decode, pieces.append)
-    for byte in "né 肝".encode():
-        on_token(byte)
-    assert pieces == ["n", "é", " ", "肝"]
 
 
 @pytest.mark.parametrize("preexisting", [False, True])
@@ -410,10 +404,7 @@ def ct_prompt(before: list[int], after: list[int]) -> VolumePrompt:
     """Text tokens around one 17-cubed CT placeholder run (token 9)."""
     ids = np.array(before + [9] * 4913 + after, dtype=np.int64)
     positions, delta, start = volume_positions(ids, 9, (17, 17, 17))
-    return VolumePrompt(
-        "", ids[None], positions, np.ones_like(ids)[None], (ids == 9).astype(np.int64)[None],
-        delta, start,
-    )
+    return VolumePrompt("", ids[None], positions, delta, start)
 
 
 @pytest.mark.parametrize(("chunk_size", "biased"), [(256, False), (0, True)])
@@ -498,7 +489,8 @@ def test_session_answers_each_ct_from_its_own_state(
     calls: list[str] = []
 
     class TwoCTProcessor(SmallProcessor):
-        def image(self, source: Path, region: str | None) -> tuple[np.ndarray, CTCrop]:
+        def image(self, source: Path | LoadedCT, region: str | None) -> tuple[np.ndarray, CTCrop]:
+            assert isinstance(source, Path)
             values = np.full((1, 1, 1), level[source], dtype=np.float32)
             crop = CTCrop(values, np.eye(4), np.eye(4), np.eye(4), (1, 1, 1), ((0, 0),) * 3,
                           (0, 0, 0), None)
@@ -625,16 +617,7 @@ def test_generation_bounds_and_restores_caller_cache_limit(
         mx.set_cache_limit(previous)
 
 
-def test_text_stream_recovers_when_prefix_changes_and_streams_processor_tokens(
-    tmp_path: Path,
-) -> None:
-    emitted: list[str] = []
-    outputs = iter(["ab", "ac", "ac\ufffd", "acd"])
-    callback = api.text_stream(lambda _tokens: next(outputs), emitted.append)
-    for token in (1, 2, 3, 4):
-        callback(token)
-    assert emitted == ["ab", "c", "d"]
-
+def test_processor_stream_waits_for_complete_utf8_characters(tmp_path: Path) -> None:
     model_dir = tmp_path / "model"
     (model_dir / "image_processor_3d").mkdir(parents=True)
     (model_dir / "image_processor_3d/preprocessor_config.json").write_text(
@@ -666,7 +649,7 @@ def test_text_stream_recovers_when_prefix_changes_and_streams_processor_tokens(
                 },
                 "model": {
                     "type": "BPE",
-                    "vocab": {"a": 0, "b": 1, "<|image_pad|>": 2},
+                    "vocab": {"a": 0, "b": 1, "<|image_pad|>": 2, "Ã": 3, "©": 4},
                     "merges": [],
                 },
             }
@@ -674,10 +657,12 @@ def test_text_stream_recovers_when_prefix_changes_and_streams_processor_tokens(
     )
     processor = Processor(model_dir)
     pieces: list[str] = []
-    stream_cb = api.text_stream(processor.decode, pieces.append)
+    stream_cb = processor.stream(pieces.append)
     stream_cb(0)
-    stream_cb(1)
-    assert "".join(pieces) == "ab"
+    stream_cb(3)
+    assert pieces == ["a"]
+    stream_cb(4)
+    assert pieces == ["a", "é"]
 
 
 def test_generate_stops_feeding_after_eos_and_synchronizes_on_callback_error(
@@ -703,8 +688,6 @@ def test_generate_stops_feeding_after_eos_and_synchronizes_on_callback_error(
         "q",
         np.array([[0, 0]]),
         np.zeros((3, 1, 2), dtype=np.int64),
-        np.ones((1, 2), dtype=np.int64),
-        np.array([[1, 0]]),
         0,
         0,
     )

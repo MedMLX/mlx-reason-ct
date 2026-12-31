@@ -34,6 +34,7 @@ from mlx_reason_ct.errors import (
 )
 from mlx_reason_ct.generation_state import PromptPrefix, cache_capacity
 from mlx_reason_ct.mlx_weights import ENGINE, REVISION, WEIGHTS_ID, require_runtime_assets
+from mlx_reason_ct.nifti import load_ct
 from mlx_reason_ct.processor_mlx import Processor, VolumePrompt, validate_tool_context
 from mlx_reason_ct.response import (
     ReportFiles,
@@ -449,7 +450,7 @@ def write_report(
     source: str | Path,
     output_dir: str | Path,
     *,
-    model_dir: str | Path,
+    model_dir: PathLike | None,
     prompt: str | None = None,
     anatomy_region: str | None = "chest",
     enable_thinking: bool = False,
@@ -484,7 +485,8 @@ def write_report(
     ``tool_choice="required"`` restricts it the same way to one call of a declared
     tool, with arguments drawn from the declared enums.
 
-    ``source`` is a HU NIfTI CT and ``model_dir`` the converted bundle root.
+    ``source`` is a HU NIfTI CT. Pass a bundle root as ``model_dir`` or ``None``
+    to download the published weights after validating the scan.
     ``precision`` is a public profile name (see ``PRECISION_PROFILES``) and
     ``max_new_tokens`` must be an integer in 1-8192. Generation is greedy.
 
@@ -517,10 +519,12 @@ def write_report(
         quantize=quantize,
         kv_cache_dtype=kv_cache_dtype,
     )
-    model_dir = Path(model_dir).expanduser()
     output_dir = Path(output_dir).expanduser().resolve()
     files = ReportFiles(output_dir)
     files.require_writable(overwrite=overwrite)
+    # Read once before resolving the 8.7 GB bundle, including the finite-voxel check.
+    volume = load_ct(Path(source))
+    model_dir = model_folder(WEIGHTS_ID, model_dir)
     processor = _load_assets(model_dir)
     checkpoint_revision = weights_revision(model_dir)
     constraint = None
@@ -528,7 +532,8 @@ def write_report(
         from mlx_reason_ct.constrained import ChoiceConstraint
 
         constraint = ChoiceConstraint(model_dir / "tokenizer.json", choices)
-    pixels, crop = processor.image(Path(source), anatomy_region)
+    pixels, crop = processor.image(volume, anatomy_region)
+    del volume
     inputs = processor.prompt(
         prompt,
         enable_thinking,
@@ -679,42 +684,6 @@ def _finish_report(
     return result
 
 
-def text_stream(
-    decode: Callable[[list[int]], str], on_text: Callable[[str], None]
-) -> Callable[[int], None]:
-    """Return a token callback that passes ``on_text`` each new piece of decoded text.
-
-    Native :class:`Processor` decoders stream incrementally via ``DecodeStream`` in
-    O(1) time per token. Custom ``decode`` callables re-decode the accumulated tokens
-    and recover via longest common prefix if a later token changes earlier text.
-    """
-    owner = getattr(decode, "__self__", None)
-    if isinstance(owner, Processor) and decode == owner.decode:
-        return owner.stream(on_text)
-    tokens: list[int] = []
-    sent = ""
-
-    def on_token(token: int) -> None:
-        nonlocal sent
-        tokens.append(token)
-        text = decode(tokens)
-        if text.endswith("\ufffd") or text == sent:
-            return
-        if text.startswith(sent):
-            on_text(text[len(sent) :])
-            sent = text
-            return
-        common = 0
-        limit = min(len(sent), len(text))
-        while common < limit and sent[common] == text[common]:
-            common += 1
-        if common < len(text):
-            on_text(text[common:])
-        sent = text
-
-    return on_token
-
-
 def ct_file(image_path: PathLike) -> Path:
     """Return the absolute CT path, refusing anything but an existing NIfTI file."""
     image = input_file("image_path", image_path).resolve()
@@ -770,8 +739,8 @@ class CTSession:
     encoded on its first call and kept for later calls with the same file and
     ``anatomy_region``, and the visual weights are released after each encoding.
     A call with another CT or region, or after the file was rewritten, drops the
-    kept CT and its decoder state, reloads only the visual weights (the 0.59 GB
-    vision shard of the 17 GB bundle) and encodes the new CT, so every CT runs at
+    kept CT and its decoder state, reloads only the visual weights (the 0.29 GB
+    vision shard of the 8.7 GB bundle) and encodes the new CT, so every CT runs at
     the one-shot peak memory. :meth:`run` takes the one-shot ``run`` options
     other than the weights and precision; pass earlier turns explicitly as
     ``history`` or ``tool_history``. Calls are serialized per session. Closing
@@ -972,11 +941,7 @@ class CTSession:
                         prefix=self._prefix,
                         cache_chunk_size=self._chunk_size,
                         constraint=constraint,
-                        on_token=(
-                            None
-                            if on_text is None
-                            else text_stream(processor.decode, on_text)
-                        ),
+                        on_token=processor.stream(on_text) if on_text is not None else None,
                     )
                 peak_mlx_memory_bytes = int(mx.get_peak_memory())
             if ct.stamp != _source_stamp(source):

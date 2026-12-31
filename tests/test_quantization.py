@@ -44,7 +44,6 @@ def _synthetic_decoder_model(
     model.precision = "bfloat16_matmul"
     model.dtype = mx.bfloat16
     model.accumulate_float32 = True
-    model.ffn_output_policy = "bounded"
     model.quantize = "none"
     model.quantize_bits = None
     model.quantize_group_size = 64
@@ -379,7 +378,6 @@ def _build_32_layer_quantized_model(*, bits: int, seed: int = 99) -> NativeModel
     model.precision = "bfloat16_matmul"
     model.dtype = mx.bfloat16
     model.accumulate_float32 = True
-    model.ffn_output_policy = "bounded"
     model.quantize = "none"
     model.quantize_bits = None
     model.quantize_group_size = 64

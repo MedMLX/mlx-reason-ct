@@ -2,7 +2,7 @@
 
 Keep normalized affine-grid rounding and border-clamped trilinear corner order.
 Direct interpolation in float64 voxel coordinates changes BF16 input rounding.
-Source operations are recorded in docs/development.md; licenses in THIRD_PARTY_NOTICES.md.
+See scripts/record_ct_resampling_reference.py and THIRD_PARTY_NOTICES.md.
 """
 
 from __future__ import annotations

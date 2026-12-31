@@ -1,15 +1,41 @@
 """Read scalar HU voxels with an unambiguous coded NIfTI transform."""
 
+from itertools import product
 from pathlib import Path
 
 import numpy as np
-from medmlx_core.volumes import read_volume
+from medmlx_core.volumes import Volume, read_volume
 
 from mlx_reason_ct._host_types import Affine, FloatArray
 from mlx_reason_ct.errors import InvalidInputError
 
+type LoadedCT = tuple[FloatArray, Affine]
 
-def load_ct(path: Path) -> tuple[FloatArray, Affine]:
+
+def _forms_agree(volume: Volume[np.float32]) -> bool:
+    """Compare physical grid corners, allowing for NIfTI quaternion encoding."""
+    corners = np.array(list(product(*[(-0.5, n - 0.5) for n in volume.data.shape])))
+
+    def matches(affine: Affine) -> bool:
+        delta = volume.qform[:3] - affine[:3]
+        offsets = corners @ delta[:, :3].T + delta[:, 3]
+        return bool(np.all(np.linalg.norm(offsets, axis=1) <= 0.1))
+
+    if matches(volume.sform):
+        return True
+    # Near a half turn, float32 quaternion rounding can move a distant corner
+    # by more than 0.1 mm. Compare the sform in the same encoding, but only
+    # for orthogonal axes because set_qform silently removes shear.
+    axes = volume.sform[:3, :3]
+    directions = axes / np.linalg.norm(axes, axis=0)
+    if not np.allclose(directions.T @ directions, np.eye(3), rtol=0, atol=1e-6):
+        return False
+    encoded = volume.header.copy()
+    encoded.set_qform(volume.sform, code=1)
+    return matches(encoded.get_qform())
+
+
+def load_ct(path: Path) -> LoadedCT:
     """Load one scalar 3D CT volume and its voxel-to-world affine.
 
     Args:
@@ -27,17 +53,14 @@ def load_ct(path: Path) -> tuple[FloatArray, Affine]:
     Raises:
         MissingDependencyError: nibabel is not installed.
         InvalidInputError: the file is unreadable, has no coded qform or sform,
-            has qform and sform that disagree, has a non-finite, non-affine or singular
-            transform or a spatial unit other than unspecified, meter, millimeter or
-            micron, or is not a finite nonempty 3D volume with real numeric voxels.
+            has conflicting coded transforms after accounting for quaternion rounding,
+            has a non-finite, non-affine or singular transform or a spatial unit
+            other than unspecified, meter, millimeter or micron, or is not a
+            finite nonempty 3D volume with real numeric voxels.
     """
     volume = read_volume(path, role="CT input")
     if not volume.qform_code and not volume.sform_code:
         raise InvalidInputError("NIfTI image has no coded qform or sform spatial transform")
-    if (
-        volume.qform_code
-        and volume.sform_code
-        and not np.allclose(volume.qform[:3], volume.sform[:3], atol=1e-5, rtol=0)
-    ):
+    if volume.qform_code and volume.sform_code and not _forms_agree(volume):
         raise InvalidInputError("NIfTI qform and sform encode different spatial grids")
     return volume.data, volume.affine

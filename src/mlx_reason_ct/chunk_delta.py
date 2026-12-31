@@ -220,7 +220,6 @@ def _source_cumsum_kernel() -> MetalKernel:
         }
         out[base + t] = buf[t];
         """,
-        compile_options={"math_mode": "safe"},
     )
 
 
