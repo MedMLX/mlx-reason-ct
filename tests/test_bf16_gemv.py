@@ -46,6 +46,9 @@ def test_invalid_buffers_are_rejected_before_dispatch(
         (128, 3),
         (256, 5),
         (2563, 32),
+        (16, 5),
+        (65, 9),
+        (128, 1),
     ],
     ids=[
         "qkv",
@@ -57,6 +60,9 @@ def test_invalid_buffers_are_rejected_before_dispatch(
         "bn8-tm1-tail",
         "bn8-inward-tail",
         "bn8-leftover-k",
+        "small-in-sn4",
+        "default-non-mod4",
+        "bn8-single-row",
     ],
 )
 def test_matches_float32_matvec_on_widened_weights(in_size: int, out_size: int) -> None:

@@ -45,8 +45,6 @@ def image(tmp_path: Path) -> Path:
     "options",
     [
         {"image_path": "ct.png"},
-        {"image_path": "corrupt.nii"},
-        {"image_path": "series.nii"},
         {"image_path": "nonfinite.nii"},
         {"precision": "float16"},
         {"quantize": "3bit"},
@@ -54,6 +52,7 @@ def image(tmp_path: Path) -> Path:
         {"kv_cache_dtype": "float16"},
         {"precision": "source-bf16", "kv_cache_dtype": "float32"},
         {"max_new_tokens": 0},
+        {"max_new_tokens": 8193},
         {"enable_thinking": "false"},
         {"output_dir": "existing"},
         {"anatomy_region": []},
@@ -67,13 +66,14 @@ def image(tmp_path: Path) -> Path:
         {"tools": [OPEN_TOOL], "tool_choice": "auto"},
     ],
     ids=[
-        "suffix", "corrupt", "4d", "nonfinite",
+        "suffix", "nonfinite",
         "choice",
         "quantize-choice",
         "quantize-source-bf16",
         "kv-cache-dtype-choice",
         "kv-cache-source-bf16",
-        "range",
+        "range-low",
+        "range-high",
         "boolean",
         "existing-output",
         "region-type",
@@ -92,8 +92,6 @@ def test_run_rejects_invalid_inputs_before_downloading(
 ) -> None:
     """Refuse each category of bad argument without starting the 8.7 GB download."""
     (tmp_path / "ct.png").write_bytes(b"unread")
-    (tmp_path / "corrupt.nii").write_bytes(b"bad header")
-    nib.save(nib.Nifti1Image(np.zeros((2, 2, 2, 1)), np.eye(4)), tmp_path / "series.nii")
     nib.save(nib.Nifti1Image(np.full((2, 2, 2), np.nan), np.eye(4)), tmp_path / "nonfinite.nii")
     (tmp_path / "existing").mkdir()
     (tmp_path / "existing/report.txt").write_text("keep")

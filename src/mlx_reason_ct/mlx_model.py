@@ -84,12 +84,6 @@ class _LinearModule(Protocol):
     weight: Array
 
 
-class _QuantizedTensorHolder(Protocol):
-    weight: Array
-    scales: Array
-    biases: Array | None
-
-
 class _QuantizedLinear(Protocol):
     weight: Array
     scales: Array
@@ -172,7 +166,7 @@ def _is_quantizable_embedding_weight(
 
 
 def _quantize_linear_weight(
-    weight: Array, *, bits: int, group_size: int, evaluate: bool = True
+    weight: Array, *, bits: int, group_size: int
 ) -> tuple[_QuantizedLinear, tuple[Array, ...]]:
     """Pack a 2D BF16 weight into an ``mlx.nn.QuantizedLinear`` layer."""
     # Construct a 1x1 shell so from_linear does not allocate an unused full random weight matrix.
@@ -184,13 +178,11 @@ def _quantize_linear_weight(
         if layer.biases is None
         else (layer.weight, layer.scales, layer.biases)
     )
-    if evaluate:
-        mx.eval(*arrays)
     return layer, arrays
 
 
 def _quantize_embedding_weight(
-    weight: Array, *, bits: int, group_size: int, evaluate: bool = True
+    weight: Array, *, bits: int, group_size: int
 ) -> tuple[_QuantizedEmbedding, tuple[Array, ...]]:
     """Pack the tied BF16 embedding matrix into an ``mlx.nn.QuantizedEmbedding`` layer."""
     # Initialize a minimal (1, group_size) shell so MLX never allocates a random 1.27 GB buffer.
@@ -202,16 +194,7 @@ def _quantize_embedding_weight(
     layer.num_embeddings = int(weight.shape[0])
     layer.dims = int(weight.shape[1])
     arrays: tuple[Array, ...] = (layer.weight, layer.scales, qb)
-    if evaluate:
-        mx.eval(*arrays)
     return layer, arrays
-
-
-def _quantized_layer_nbytes(layer: _QuantizedTensorHolder) -> int:
-    total = int(layer.weight.nbytes) + int(layer.scales.nbytes)
-    if layer.biases is not None:
-        total += int(layer.biases.nbytes)
-    return total
 
 
 def _rms_fp32(x: Array, weight: Array) -> Array:
@@ -819,8 +802,6 @@ class NativeModel:
         ``embed_tokens`` to ``quantized_embeddings``. Vision weights, norms, convolutions
         and decay gates stay unquantized.
         """
-        if bits not in {4, 8}:
-            raise InvalidInputError(f"Unsupported quantization bit width: {bits}")
         layers = self.quantized_layers
         embeddings = self.quantized_embeddings
         created: list[Array] = []
@@ -830,14 +811,10 @@ class NativeModel:
                 continue
             prefix = name.removesuffix(".weight")
             if _is_quantizable_decoder_weight(name, value, group_size):
-                ql, arrays = _quantize_linear_weight(
-                    value, bits=bits, group_size=group_size, evaluate=False
-                )
+                ql, arrays = _quantize_linear_weight(value, bits=bits, group_size=group_size)
                 layers[prefix] = ql
             elif _is_quantizable_embedding_weight(name, value, bits=bits, group_size=group_size):
-                qe, arrays = _quantize_embedding_weight(
-                    value, bits=bits, group_size=group_size, evaluate=False
-                )
+                qe, arrays = _quantize_embedding_weight(value, bits=bits, group_size=group_size)
                 embeddings[prefix] = qe
             else:
                 continue
@@ -849,14 +826,6 @@ class NativeModel:
             self.quantize_group_size = group_size
             self._compile_ready = None
         return created
-
-    def weight_nbytes(self) -> int:
-        """Return total resident weight bytes across dense and quantized tensors."""
-        total = sum(int(tensor.nbytes) for tensor in self.weights.values())
-        total += sum(_quantized_layer_nbytes(layer) for layer in self.quantized_layers.values())
-        return total + sum(
-            _quantized_layer_nbytes(layer) for layer in self.quantized_embeddings.values()
-        )
 
     def _project_bf16(self, x: Array, name: str) -> Array:
         """Project ``x`` in BF16 using a quantized layer when present, else BF16 matmul."""

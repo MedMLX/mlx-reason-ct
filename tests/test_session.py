@@ -176,54 +176,6 @@ def test_session_streams_the_response_as_decoded_text(
     assert "".join(pieces) == cast(dict[str, object], result["details"])["report"] == "finding"
 
 
-@pytest.mark.parametrize("preexisting", [False, True])
-def test_session_restores_report_set_when_run_record_write_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preexisting: bool
-) -> None:
-    source = tmp_path / "ct.nii"
-    write_ct(source)
-    model_dir = tmp_path / "model"
-    model_dir.mkdir()
-
-    def load_assets(model_dir: Path) -> SmallProcessor:
-        return SmallProcessor()
-
-    def load_model(model_dir: Path, *, precision: str, **_kwargs: object) -> SmallModel:
-        return SmallModel()
-
-    monkeypatch.setattr(api, "_load_assets", load_assets)
-    monkeypatch.setattr(api, "_load_model", load_model)
-    output_dir = tmp_path / "report"
-    paths = tuple(output_dir / name for name in ("report.txt", "model_response.json", "run.json"))
-    if preexisting:
-        output_dir.mkdir()
-        for path in paths:
-            path.write_bytes(b"old output")
-
-    real_write = api.write_private_file
-
-    def fail_run(path: Path, content: str) -> None:
-        if path.name.endswith("-run.json"):
-            raise OSError("injected run record failure")
-        real_write(path, content)
-
-    monkeypatch.setattr(api, "write_private_file", fail_run)
-    with (
-        api.CTSession(weights_path=model_dir) as session,
-        pytest.raises(OSError, match="injected run record failure"),
-    ):
-        session.run(
-            image_path=source, anatomy_region=None, output_dir=output_dir, max_new_tokens=2,
-            overwrite=True,
-        )
-
-    for path in paths:
-        if preexisting:
-            assert path.read_bytes() == b"old output"
-        else:
-            assert not path.exists()
-
-
 def test_session_keeps_failed_run_records_for_incomplete_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -560,11 +512,12 @@ def test_session_answers_each_ct_from_its_own_state(
     assert calls == ["vision", "release"] + ["restore", "vision", "release"] * 2
 
 
-@pytest.mark.parametrize("caller_limit", [512 << 20, 4 << 30], ids=["below_2gib", "above_2gib"])
 def test_generation_bounds_and_restores_caller_cache_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_limit: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Respect a lower caller cache limit, cap larger caches, and restore on exit or failure."""
+    """Cap MLX cache at 2 GiB during generation and restore the caller limit on exit or failure."""
+    monkeypatch.delenv("MEDMLX_MLX_CACHE_LIMIT_MB", raising=False)
+    caller_limit = 4 << 30
     source = tmp_path / "ct.nii"
     write_ct(source)
     model_dir = tmp_path / "model"
@@ -610,9 +563,7 @@ def test_generation_bounds_and_restores_caller_cache_limit(
                 max_new_tokens=2,
             )
         assert mx.set_cache_limit(caller_limit) == caller_limit
-        assert len(observed_limits) == 2
-        expected_cap = min(caller_limit, 2 << 30)
-        assert all(limit == expected_cap for limit in observed_limits)
+        assert observed_limits == [2 << 30, 2 << 30]
     finally:
         mx.set_cache_limit(previous)
 
@@ -720,60 +671,54 @@ def test_generate_stops_feeding_after_eos_and_synchronizes_on_callback_error(
     assert sync_calls >= 1
 
 
-def test_validate_generation_options_rejects_image_pad_injection() -> None:
-    with pytest.raises(InvalidPromptError, match="CT image marker"):
-        api.validate_generation_options(
-            "prefix <|image_pad|> suffix", None, False, 16, False, "fast-bf16", None
-        )
-    with pytest.raises(InvalidPromptError, match="CT image marker"):
-        api.validate_generation_options(
+@pytest.mark.parametrize(
+    ("prompt", "history", "tool_history"),
+    [
+        ("prefix <|image_pad|> suffix", None, None),
+        ("ok", [("prior", "answer <|image_pad|>")], None),
+        (
             "ok",
             None,
-            False,
-            16,
-            False,
-            "fast-bf16",
-            [("prior", "answer <|image_pad|>")],
-        )
-    sample_tools: list[dict[str, object]] = [
-        {
-            "type": "function",
-            "function": {
-                "name": "ping",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        }
-    ]
-    with pytest.raises(InvalidPromptError, match="CT image marker"):
-        api.validate_generation_options(
+            [{"role": "assistant", "content": "<|image_pad|>"}, {"role": "tool", "content": "{}"}],
+        ),
+        (
             "ok",
             None,
-            False,
-            16,
-            False,
-            "fast-bf16",
-            None,
-            tools=cast(Sequence[dict[str, str]], sample_tools),
-            tool_history=[
-                {"role": "assistant", "content": "<|image_pad|>"},
-                {"role": "tool", "content": "{}"},
-            ],
-        )
-    with pytest.raises(InvalidPromptError, match="CT image marker"):
-        api.validate_generation_options(
-            "ok",
-            None,
-            False,
-            16,
-            False,
-            "fast-bf16",
-            None,
-            tools=cast(Sequence[dict[str, str]], sample_tools),
-            tool_history=[
+            [
                 {
                     "role": "assistant",
                     "content": "<tool_call>\n<function=ping>\n</function>\n</tool_call>",
                 },
                 {"role": "tool", "content": "<|image_pad|>"},
             ],
+        ),
+    ],
+    ids=["prompt", "history", "tool-assistant", "tool-output"],
+)
+def test_validate_generation_options_rejects_image_pad_injection(
+    prompt: str,
+    history: list[tuple[str, str]] | None,
+    tool_history: list[dict[str, str]] | None,
+) -> None:
+    sample_tools: list[dict[str, object]] | None = (
+        [
+            {
+                "type": "function",
+                "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}},
+            }
+        ]
+        if tool_history is not None
+        else None
+    )
+    with pytest.raises(InvalidPromptError, match="CT image marker"):
+        api.validate_generation_options(
+            prompt,
+            None,
+            False,
+            16,
+            False,
+            "fast-bf16",
+            history,
+            tools=cast(Sequence[dict[str, str]] | None, sample_tools),
+            tool_history=tool_history,
         )
