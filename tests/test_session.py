@@ -294,7 +294,7 @@ def test_constrained_report_preserves_the_literal_selected_choice(
     model_dir = tmp_path / "model"
     (model_dir / "mlx").mkdir(parents=True)
     for name in SHARDS:
-        (model_dir / "mlx" / name).touch()
+        mx.save_safetensors(str(model_dir / "mlx" / name), {"value": mx.zeros((1,))})
     for name in ("config.json", "generation_config.json"):
         (model_dir / name).write_text("{}")
     (model_dir / "image_processor_3d").mkdir()

@@ -29,7 +29,9 @@ from mlx_reason_ct._payloads import JsonValue
 _BLOCK = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
 _FUNCTION = re.compile(r"\s*<function=([^>\s]+)>(.*)</function>\s*", re.DOTALL)
 _PARAMETER = re.compile(r"\s*<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
-_MARKUP = ("<tool_call>", "</tool_call>", "<function=", "</function>")
+_MARKUP = (
+    "<tool_call>", "</tool_call>", "<function=", "</function>", "<parameter=", "</parameter>",
+)
 _JSON_TYPES: dict[str, tuple[type, ...]] = {
     "integer": (int,),
     "number": (int, float),
@@ -71,13 +73,29 @@ def _finite_float(token: str) -> float:
     return value
 
 
+def _unique_keys(pairs: list[tuple[str, JsonValue]]) -> JsonValue:
+    """Reject a repeated key, whose intended value is unknown."""
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("JSON object repeats a key")
+    return value
+
+
 def _parse_value(text: str) -> JsonValue:
     # Only the complete scalar may use the template spelling. Keep JSON strict
     # inside arrays and objects and never rewrite the contents of strings.
     literal = {"True": "true", "False": "false", "None": "null"}.get(text.strip(), text)
-    return cast(JsonValue, json.loads(
-        literal, parse_constant=_reject_nonfinite, parse_float=_finite_float,
-    ))
+    try:
+        value = cast(JsonValue, json.loads(
+            literal, parse_constant=_reject_nonfinite, parse_float=_finite_float,
+            object_pairs_hook=_unique_keys,
+        ))
+        # An escape can name half of a surrogate pair, which no UTF-8 output can carry.
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except RecursionError as error:
+        # A repeating generation can nest brackets past the decoder's limit.
+        raise ValueError("JSON value is nested too deeply") from error
+    return value
 
 
 def _json_equal(value: JsonValue, choice: JsonValue) -> bool:
@@ -94,34 +112,36 @@ def _json_equal(value: JsonValue, choice: JsonValue) -> bool:
 
 
 def _argument(tool: str, name: str, text: str, schema: Mapping[str, JsonValue]) -> JsonValue:
-    """Read one raw parameter value as the JSON type its schema declares."""
+    """Read one raw parameter value as a JSON type its schema declares."""
     declared = schema.get("type")
-    value: JsonValue = text
-    if isinstance(declared, str) and declared in _JSON_TYPES:
-        try:
-            value = _parse_value(text)
-        except ValueError as error:
-            raise ToolCallError(f"{tool}: parameter {name} must be a JSON {declared}") from error
-        expected = _JSON_TYPES[declared]
-        # bool is an int in Python but not a JSON number.
-        if not isinstance(value, expected) or (isinstance(value, bool) and bool not in expected):
-            raise ToolCallError(f"{tool}: parameter {name} must be a JSON {declared}")
     choices = schema.get("enum")
-    if isinstance(choices, list):
-        if not isinstance(declared, str) and not any(
-            isinstance(choice, str) and choice == text for choice in choices
-        ):
-            try:
-                parsed = _parse_value(text)
-            except ValueError:
-                parsed = text
-            if not isinstance(parsed, str):
-                value = parsed
-        if not any(_json_equal(value, choice) for choice in choices):
-            raise ToolCallError(
-                f"{tool}: parameter {name} must be one of "
-                f"{json.dumps(choices, ensure_ascii=False, allow_nan=False)}"
-            )
+    if declared is None and isinstance(choices, list):
+        # An enum without a type can list any JSON value.
+        kinds: list[JsonValue] = [*_JSON_TYPES, "string"]
+    else:
+        kinds = declared if isinstance(declared, list) else [declared]
+    expected = tuple(
+        kind for item in kinds if isinstance(item, str) for kind in _JSON_TYPES.get(item, ())
+    )
+    value: JsonValue = text
+    # Text that a string type allows and the enum lists verbatim is taken as written.
+    literal = "string" in kinds and isinstance(choices, list) and text in choices
+    if expected and not literal:
+        try:
+            parsed = _parse_value(text)
+        except ValueError:
+            parsed = text
+        # bool is an int in Python but not a JSON number.
+        if isinstance(parsed, expected) and (not isinstance(parsed, bool) or bool in expected):
+            value = parsed
+        elif "string" not in kinds:
+            wanted = " or ".join(str(item) for item in kinds)
+            raise ToolCallError(f"{tool}: parameter {name} must be a JSON {wanted}")
+    if isinstance(choices, list) and not any(_json_equal(value, choice) for choice in choices):
+        raise ToolCallError(
+            f"{tool}: parameter {name} must be one of "
+            f"{json.dumps(choices, ensure_ascii=False, allow_nan=False)}"
+        )
     return value
 
 

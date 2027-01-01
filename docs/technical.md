@@ -267,7 +267,7 @@ of 12 there.
 
 **Using a tool result.** With the measured value returned as the tool result,
 the answer quoted the liver volume in 12 of 12 series (once rounded to the
-millilitre) and the lesion diameter in 9 of 12. For the largest lung nodule it
+milliliter) and the lesion diameter in 9 of 12. For the largest lung nodule it
 quoted the diameter in 2 of 6 and otherwise answered in categories
 ("moderate-sized"); asking it to "report the measured diameter of each lung
 nodule" raised that to 5 of 6. With an empty detection result it reported no

@@ -26,7 +26,7 @@ Generate reports and answer questions about 3D chest and abdominal CT scans on A
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `mlx-reason-ct` | 8.7 GB | 11.26 GB | Apple M5 Max, LUNA16 chest CT, `fast-bf16` report |
+| `mlx-reason-ct` | 8.7 GB | 11.26 GB measured, 12.5 GB declared to MedMLX | Apple M5 Max, LUNA16 chest CT, `fast-bf16` report |
 
 ## Install
 
@@ -59,7 +59,7 @@ research. Review every generated report against the scan.
 - For abdominal CT, set `anatomy_region="abdomen"`. Pass `prompt` to ask a question
   instead of requesting a structured report.
 - The peak above covers MLX memory. A separate `source-bf16` run peaked at
-  12.46 GB. Leave room for preprocessing, macOS and other applications. See the [measurements](https://github.com/MedMLX/mlx-reason-ct/blob/main/docs/technical.md#measurements).
+  12.46 GB, which sets the declared value. Leave room for preprocessing, macOS and other applications. See the [measurements](https://github.com/MedMLX/mlx-reason-ct/blob/main/docs/technical.md#measurements).
 - To reuse a local bundle, pass `weights_path` pointing to the folder containing
   the runtime files and the `mlx/` shards. Older FP32 bundles also work.
 
@@ -80,7 +80,8 @@ mlx-reason-ct chat --input ct.nii.gz --model-dir models --output-dir outputs/con
 ```
 
 `verify` checks the manifest metadata and the presence of the runtime files and
-all 35 shards. It does not check shard contents.
+all 35 shards. It does not check tensor values. The unreleased development version
+also detects truncated shards.
 
 `chat` keeps the model loaded and streams each answer. It saves each turn in a
 separate folder, starting at `outputs/conversation/turn-001`. Press Enter on an empty line

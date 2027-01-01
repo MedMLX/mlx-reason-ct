@@ -35,29 +35,54 @@ MODEL_FILES = (
 RUNTIME_FILES = ("LICENSE", *MODEL_FILES)
 
 
+def _require_complete_shard(path: Path) -> None:
+    """Raise InvalidInputError unless ``path`` holds every byte its header declares.
+
+    An interrupted copy or download leaves a short file. Only the safetensors
+    header is read, so this takes milliseconds and no tensor memory.
+    """
+    size = path.stat().st_size
+    with path.open("rb") as file:
+        length = int.from_bytes(file.read(8), "little")
+        # Bound the read by the file, since a damaged length can be any 64-bit value.
+        header = file.read(length) if 0 < length <= size - 8 else b""
+    try:
+        tensors = cast(dict[str, dict[str, list[int]]], json.loads(header))
+        end = max(
+            entry["data_offsets"][1] for name, entry in tensors.items() if name != "__metadata__"
+        )
+        complete = size == 8 + length + end
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError) as error:
+        raise InvalidInputError(f"Model shard is not a safetensors file: {path.name}") from error
+    if not complete:
+        raise InvalidInputError(f"Model shard is incomplete: {path.name}")
+
+
 def require_runtime_assets(model_dir: Path) -> None:
     """Require actual processor files and native shards, without a conversion receipt.
 
-    This checks file availability only. The processor parses its real configuration
-    and the native loader checks shard dtypes. Source identity is not
-    inferred from a sidecar, directory name, or conversion metadata.
+    This checks that each file exists and each shard is complete. The processor
+    parses its real configuration and the native loader checks shard dtypes. Source
+    identity is not inferred from a sidecar, directory name, or conversion metadata.
     """
     for name in (*MODEL_FILES, *(f"mlx/{shard}" for shard in SHARDS)):
         if not (model_dir / name).is_file():
             raise InvalidInputError(f"NV-Reason-CT model asset missing: {name}")
+    for shard in SHARDS:
+        _require_complete_shard(model_dir / "mlx" / shard)
 
 
 def read_manifest(model_dir: Path) -> BundleManifest:
     """Read and check a converted bundle's manifest against the pinned conversion.
 
-    Checks that the runtime files and every listed shard exist, and that engine,
-    revision and dtype match the pinned values. Shard contents are not hashed or
-    read.
+    Checks that the runtime files exist, that every listed shard is a complete
+    safetensors file, and that engine, revision and dtype match the pinned values.
+    Tensor values are not hashed or read.
 
     Raises:
-        InvalidInputError: a runtime file, the manifest or a shard is missing,
-            the manifest is not valid JSON, or its provenance or shard inventory
-            differs from the pinned conversion.
+        InvalidInputError: a runtime file, the manifest or a shard is missing, a
+            shard is truncated, the manifest is not valid JSON, or its provenance
+            or shard inventory differs from the pinned conversion.
     """
     for name in RUNTIME_FILES:
         if not (model_dir / name).is_file():
@@ -67,7 +92,7 @@ def read_manifest(model_dir: Path) -> BundleManifest:
         raise InvalidInputError(f"MLX-Reason-CT cache manifest missing: {MANIFEST}")
     try:
         payload: object = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise InvalidInputError(f"MLX-Reason-CT cache manifest is not JSON: {error}") from error
     if not isinstance(payload, dict):
         raise InvalidInputError("MLX-Reason-CT cache manifest must be an object")
@@ -89,4 +114,5 @@ def read_manifest(model_dir: Path) -> BundleManifest:
     for name in SHARDS:
         if not (model_dir / "mlx" / name).is_file():
             raise InvalidInputError(f"MLX-Reason-CT cache shard missing: {name}")
+        _require_complete_shard(model_dir / "mlx" / name)
     return manifest

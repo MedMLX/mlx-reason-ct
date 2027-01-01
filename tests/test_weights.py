@@ -33,6 +33,17 @@ def download_inventory(revision: str) -> list[DryRunFileInfo]:
     ]
 
 
+def shard_bytes() -> bytes:
+    """Return a complete safetensors file holding one float32 value."""
+    header = json.dumps(
+        {
+            "__metadata__": {"format": "mlx"},
+            "value": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+        }
+    ).encode()
+    return len(header).to_bytes(8, "little") + header + bytes(4)
+
+
 def make_bundle(directory: Path) -> Path:
     """Create a minimal bundle for manifest and asset admission tests."""
     directory.mkdir()
@@ -43,7 +54,7 @@ def make_bundle(directory: Path) -> Path:
     shard_dir = directory / "mlx"
     shard_dir.mkdir()
     for name in weights.SHARDS:
-        (shard_dir / name).write_bytes(b"placeholder")
+        (shard_dir / name).write_bytes(shard_bytes())
     (shard_dir / "manifest.json").write_text(
         json.dumps(
             {
@@ -114,6 +125,30 @@ def test_bundle_rejects_corruption(tmp_path: Path, corruption: str) -> None:
         manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(InvalidInputError):
         weights.read_manifest(bundle)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        shard_bytes()[:4],
+        shard_bytes()[:-1],
+        (2**63).to_bytes(8, "little") + shard_bytes()[8:],
+        (2).to_bytes(8, "little") + b"{}",
+        (2).to_bytes(8, "little") + b"[]",
+        (1).to_bytes(8, "little") + b"\xff",
+    ],
+    ids=["empty", "short-length", "short-data", "huge-length", "no-tensors", "list", "not-utf8"],
+)
+def test_incomplete_shard_is_rejected_before_loading(tmp_path: Path, content: bytes) -> None:
+    """Name the damaged shard instead of reporting the bundle as verified."""
+    bundle = make_bundle(tmp_path / "bundle")
+    weights.require_runtime_assets(bundle)
+    # The last shard is the one a load would reach only after reading all the others.
+    (bundle / "mlx" / weights.SHARDS[-1]).write_bytes(content)
+    for check in (weights.read_manifest, weights.require_runtime_assets):
+        with pytest.raises(InvalidInputError, match=weights.SHARDS[-1]):
+            check(bundle)
 
 
 def test_download_records_the_fetched_revision(

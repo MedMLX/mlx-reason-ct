@@ -41,6 +41,27 @@ TOOLS: list[dict[str, JsonValue]] = [
 LIVER = "<tool_call>\n<function=segment_organ>\n<parameter=organ>\nliver\n</parameter>\n"
 
 
+def one_parameter_tool(schema: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
+    """Return a ``set_value`` tool whose only parameter, ``value``, has ``schema``."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "set_value",
+                "parameters": {"type": "object", "properties": {"value": schema}},
+            },
+        }
+    ]
+
+
+def one_parameter_call(raw: str) -> str:
+    """Return a ``set_value`` call with ``raw`` as its parameter text."""
+    return (
+        "<tool_call>\n<function=set_value>\n<parameter=value>\n"
+        f"{raw}\n</parameter>\n</function>\n</tool_call>"
+    )
+
+
 def response(text: str) -> dict[str, object]:
     _, content, _ = prepare_response(text, {"terminated_by_eos": True}, tools=TOOLS)
     record: dict[str, object] = json.loads(content)
@@ -223,6 +244,60 @@ def test_nested_enum_values_distinguish_booleans_from_numbers(invalid: str) -> N
     # JSON treats equivalent integer and float spellings as the same number.
     _, calls = parse_tool_calls(prefix + '{"levels":[1.0,0]}' + suffix, tools)
     assert calls[0]["arguments"]["options"] == {"levels": [1.0, 0]}
+
+
+@pytest.mark.parametrize(
+    ("raw", "value"), [("4", 4), ("None", None), ("null", None)]
+)
+def test_a_list_of_types_converts_to_a_declared_type(raw: str, value: JsonValue) -> None:
+    tools = one_parameter_tool({"type": ["integer", "null"]})
+    _, calls = parse_tool_calls(one_parameter_call(raw), tools)
+    assert calls[0]["arguments"] == {"value": value}
+
+
+@pytest.mark.parametrize("raw", ["four", "4.5", "true", '"4"'])
+def test_a_list_of_types_rejects_other_values(raw: str) -> None:
+    tools = one_parameter_tool({"type": ["integer", "null"]})
+    with pytest.raises(ToolCallError, match="must be a JSON integer or null"):
+        parse_tool_calls(one_parameter_call(raw), tools)
+
+
+def test_a_list_of_types_with_string_keeps_other_text() -> None:
+    tools = one_parameter_tool({"type": ["string", "integer"]})
+    values = [
+        parse_tool_calls(one_parameter_call(raw), tools)[1][0]["arguments"]["value"]
+        for raw in ("4", "left lung", "4.5")
+    ]
+    assert values == [4, "left lung", "4.5"]
+
+
+@pytest.mark.parametrize("value", ['{"dose": 1, "dose": 2}', '{"scan": {"id": 1, "id": 1}}'])
+def test_repeated_object_key_is_refused(value: str) -> None:
+    with pytest.raises(ToolCallError, match="must be a JSON object"):
+        parse_tool_calls(one_parameter_call(value), one_parameter_tool({"type": "object"}))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Nesting past the JSON decoder's limit.
+        one_parameter_call("[" * 100_000),
+        # A parameter outside any call.
+        "<parameter=value>\n4\n</parameter>",
+        # Half of a surrogate pair.
+        one_parameter_call('["\\ud800"]'),
+    ],
+    ids=["deep-nesting", "bare-parameter", "lone-surrogate"],
+)
+def test_malformed_markup_keeps_the_answer_and_reports_the_error(text: str) -> None:
+    tools = one_parameter_tool({"type": "array"})
+    _, content, _ = prepare_response(
+        "No focal lesion.\n" + text, {"terminated_by_eos": True}, tools=tools
+    )
+    record = json.loads(content)
+    assert record["report"].startswith("No focal lesion.")
+    assert record["tool_calls"] == []
+    assert record["tool_call_error"]
 
 
 def test_tool_call_choices_caps_combinatorial_enumeration() -> None:

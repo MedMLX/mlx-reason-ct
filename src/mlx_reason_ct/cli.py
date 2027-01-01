@@ -47,7 +47,7 @@ def main() -> int:
     )
     download.add_argument("--model-dir", type=Path, required=True)
     verify = commands.add_parser(
-        "verify", help="Check manifest metadata and required file presence"
+        "verify", help="Check manifest metadata, runtime files and shard completeness"
     )
     verify.add_argument("--model-dir", type=Path, required=True)
     report = commands.add_parser("report", help="Generate a report from one local HU NIfTI CT")
@@ -80,7 +80,8 @@ def main() -> int:
             "--kv-cache-dtype",
             choices=KV_CACHE_DTYPES,
             default=None,
-            help="KV cache storage dtype under fast-bf16 (defaults to bfloat16 when quantized)",
+            help="KV cache storage dtype under fast-bf16 (defaults to bfloat16 with "
+            "--quantize or source-bf16)",
         )
         command.add_argument(
             "--overwrite", action="store_true", help="Replace existing report files"
