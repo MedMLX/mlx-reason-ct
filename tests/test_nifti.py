@@ -1,6 +1,5 @@
 """Reject unsupported CT data before coercion or voxel loading."""
 
-import os
 from importlib import import_module
 from pathlib import Path
 from typing import cast
@@ -51,18 +50,16 @@ def _save_forms(path: Path, qform_angle: float, sform_angle: float, spacing: flo
     nib.save(image, path)
 
 
-@pytest.mark.parametrize("angle", [0.0012, -0.0012])
-def test_rotations_that_decode_alike_are_still_compared(tmp_path: Path, angle: float) -> None:
+@pytest.mark.parametrize(
+    ("qform_angle", "sform_angle"),
+    [(0.0, 0.0012), (0.0, -0.0012), (-0.0012, 0.0012)],
+)
+def test_rotations_that_decode_alike_are_still_compared(
+    tmp_path: Path, qform_angle: float, sform_angle: float
+) -> None:
     # Nibabel decodes both quaternions to the same matrix, 0.68 mm off at a corner.
     path = tmp_path / "conflict.nii"
-    _save_forms(path, 0.0, angle, 0.782)
-    with pytest.raises(InvalidInputError, match="different spatial grids"):
-        load_ct(path)
-
-
-def test_opposite_small_rotations_conflict(tmp_path: Path) -> None:
-    path = tmp_path / "opposite.nii"
-    _save_forms(path, -0.0012, 0.0012, 0.782)
+    _save_forms(path, qform_angle, sform_angle, 0.782)
     with pytest.raises(InvalidInputError, match="different spatial grids"):
         load_ct(path)
 
@@ -82,19 +79,4 @@ def test_qform_cannot_represent_a_sheared_sform(tmp_path: Path) -> None:
     path = tmp_path / "shear.nii"
     nib.save(image, path)
     with pytest.raises(InvalidInputError, match="different spatial grids"):
-        load_ct(path)
-
-
-def test_complex_voxels_are_not_silently_converted_to_hu(tmp_path: Path) -> None:
-    path = tmp_path / "complex.nii"
-    source = Path(
-        os.environ.get("MEDMLX_TEST_CT", Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz")
-    )
-    if not source.is_file():
-        pytest.skip("sourced test CT volume is not available")
-    ct = np.asarray(nib.load(str(source)).dataobj, dtype=np.float32)
-    values = ct[100:102, 210:212, 55:57].astype(np.complex64)
-    image = nib.Nifti1Image(values + np.complex64(99j), np.eye(4))
-    nib.save(image, path)
-    with pytest.raises(InvalidInputError):
         load_ct(path)

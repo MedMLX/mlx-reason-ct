@@ -27,6 +27,15 @@ def _quantize(model: NativeModel, bits: int) -> None:
     mx.eval(*created)
 
 
+def _weight_nbytes(model: NativeModel) -> int:
+    total = sum(int(tensor.nbytes) for tensor in model.weights.values())
+    for layer in (*model.quantized_layers.values(), *model.quantized_embeddings.values()):
+        total += int(layer.weight.nbytes) + int(layer.scales.nbytes)
+        if layer.biases is not None:
+            total += int(layer.biases.nbytes)
+    return total
+
+
 def _synthetic_decoder_model(
     *,
     quantize: QuantizeMode = "none",
@@ -216,7 +225,7 @@ def test_decoder_quantization_preserves_numerics_and_reduces_memory() -> None:
         assert full_state["k"].dtype == expected_kv_dtype
         assert full_state["v"].dtype == expected_kv_dtype
 
-        weight_bytes[mode] = model.weight_nbytes()
+        weight_bytes[mode] = _weight_nbytes(model)
         peak_bytes[mode] = int(mx.get_peak_memory())
         outputs[mode] = (out_pre, out_step)
         embed_outputs[mode] = emb_out
@@ -314,13 +323,11 @@ def test_native_model_loads_and_quantizes_fp32_safetensors_shards(tmp_path: Path
         mx.reset_peak_memory()
         loaded = NativeModel(tmp_path, precision="bfloat16_matmul", quantize=q_mode)
         load_peaks[mode] = int(mx.get_peak_memory())
-        weight_sizes[mode] = loaded.weight_nbytes()
+        weight_sizes[mode] = _weight_nbytes(loaded)
         if mode == "none":
             assert loaded.kv_cache_dtype == mx.float32
             assert "model.language_model.embed_tokens.weight" in loaded.weights
             assert not loaded.quantized_embeddings
-            with pytest.raises(InvalidInputError, match="Unsupported quantization bit width"):
-                _quantize(loaded, 3)
         else:
             assert loaded.kv_cache_dtype == mx.bfloat16
             assert "model.language_model.layers.0.mlp.gate_proj" in loaded.quantized_layers

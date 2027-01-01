@@ -93,8 +93,13 @@ def test_native_triangle_preserves_mlx_reduction_order(matrices: int) -> None:
     )
 
 
-@pytest.mark.parametrize("length", [1, 63, 64, 65, 129, 1097])
-def test_native_chunk_delta_matches_independent_recurrence_and_continuation(length: int) -> None:
+@pytest.mark.parametrize(
+    ("length", "source_bfloat16"),
+    [(1, False), (63, False), (64, False), (65, False), (65, True), (129, False), (1097, False)],
+)
+def test_native_chunk_delta_matches_independent_recurrence_and_continuation(
+    length: int, source_bfloat16: bool
+) -> None:
     from mlx_reason_ct.chunk_delta import chunk_delta, mx
 
     rng = np.random.default_rng(431)
@@ -115,7 +120,9 @@ def test_native_chunk_delta_matches_independent_recurrence_and_continuation(leng
         delta = (v[:, t] - np.sum(expected_state * kt[..., None], axis=-2)) * beta[:, t, :, None]
         expected_state += kt[..., None] * delta[..., None, :]
         expected.append(np.sum(expected_state * qt[..., None], axis=-2))
-    actual, state = chunk_delta(*map(mx.array, (q, k, v, g, beta, initial)))
+    actual, state = chunk_delta(
+        *map(mx.array, (q, k, v, g, beta, initial)), source_bfloat16=source_bfloat16
+    )
     np.testing.assert_allclose(
         cast(FloatArray, np.array(actual)), np.stack(expected, axis=1), atol=2e-6, rtol=2e-5
     )
@@ -134,6 +141,7 @@ def test_native_chunk_delta_matches_independent_recurrence_and_continuation(leng
             mx.array(g[:, :split]),
             mx.array(beta[:, :split]),
             mx.array(initial),
+            source_bfloat16=source_bfloat16,
         )
         rest, continued = chunk_delta(
             mx.array(q[:, split:]),
@@ -142,6 +150,8 @@ def test_native_chunk_delta_matches_independent_recurrence_and_continuation(leng
             mx.array(g[:, split:]),
             mx.array(beta[:, split:]),
             prior,
+            source_bfloat16=source_bfloat16,
+            prior_tokens=split,
         )
         np.testing.assert_allclose(
             cast(FloatArray, np.array(mx.concatenate([first, rest], axis=1))),

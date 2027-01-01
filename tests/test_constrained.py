@@ -234,6 +234,7 @@ def test_added_token_that_decoding_keeps_is_a_valid_choice(tmp_path: Path) -> No
         for values in ([9, 0, 1, 0], [0, 9, 1, 0], [0, 0, 1, 9])
     ]
     assert selected == [2, 0, 3]
+    assert ChoiceConstraint(path, ["<t>a"]).forced(4, (3,)) == [2, 0, 3]
 
 
 def test_vocabulary_cache_invalidates_when_ctime_changes_with_preserved_size_and_mtime(

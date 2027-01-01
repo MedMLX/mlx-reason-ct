@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
 import numpy as np
 from numpy.typing import NDArray
@@ -15,9 +15,6 @@ type Affine = NDArray[np.float64]
 
 
 class NiftiHeader(Protocol):
-    def get_data_shape(self) -> tuple[int, ...]: ...
-    def get_data_dtype(self) -> np.dtype[np.generic]: ...
-    def get_xyzt_units(self) -> tuple[str, str]: ...
     def set_xyzt_units(self, xyz: str) -> None: ...
 
 
@@ -34,8 +31,6 @@ class NiftiImage(Protocol):
     dataobj: HostArray | ArrayBuffer
 
     def set_qform(self, affine: Affine, code: int) -> None: ...
-    def get_qform(self, *, coded: Literal[True]) -> tuple[Affine | None, int]: ...
-    def get_sform(self, *, coded: Literal[True]) -> tuple[Affine | None, int]: ...
 
 
 class Orientations(Protocol):
@@ -46,13 +41,8 @@ class Orientations(Protocol):
     def apply_orientation[T: np.generic](self, arr: NDArray[T], ornt: Affine) -> NDArray[T]: ...
 
 
-class FileImages(Protocol):
-    ImageFileError: type[Exception]
-
-
 class Nibabel(Protocol):
     orientations: Orientations
-    filebasedimages: FileImages
 
     def load(self, filename: str, *, mmap: bool = True) -> NiftiImage: ...
     def Nifti1Image(self, dataobj: HostArray, affine: HostArray) -> NiftiImage: ...
@@ -60,7 +50,6 @@ class Nibabel(Protocol):
 
 
 class Ndimage(Protocol):
-    def binary_fill_holes(self, input: NDArray[np.bool_]) -> NDArray[np.bool_]: ...
     def label(self, input: NDArray[np.bool_]) -> tuple[NDArray[np.int32], int]: ...
     def find_objects(
         self, input: NDArray[np.int32], max_label: int = 0
