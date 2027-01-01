@@ -7,7 +7,7 @@ Generate reports and answer questions about 3D chest and abdominal CT scans on A
 [![PyPI](https://img.shields.io/pypi/v/mlx-reason-ct)](https://pypi.org/project/mlx-reason-ct/)
 [![Python](https://img.shields.io/pypi/pyversions/mlx-reason-ct)](https://pypi.org/project/mlx-reason-ct/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/mlx-reason-ct.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-reason-ct/blob/v0.11.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/mlx-reason-ct/blob/v0.12.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/mlx-reason-ct-bf16)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -36,7 +36,7 @@ Use Python 3.13 or 3.14 on a Mac with Apple Silicon and Metal. These commands us
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "mlx-reason-ct>=0.11.0"
+uv pip install "mlx-reason-ct>=0.12.0"
 ```
 
 ## Run
@@ -80,8 +80,7 @@ mlx-reason-ct chat --input ct.nii.gz --model-dir models --output-dir outputs/con
 ```
 
 `verify` checks the manifest metadata and the presence of the runtime files and
-all 35 shards. It does not check tensor values. The unreleased development version
-also detects truncated shards.
+all 35 shards, and detects truncated shards. It does not check tensor values.
 
 `chat` keeps the model loaded and streams each answer. It saves each turn in a
 separate folder, starting at `outputs/conversation/turn-001`. Press Enter on an empty line
@@ -235,7 +234,7 @@ already-answered `(question, answer)` pairs, oldest first.
 Install the `tools` extra for this example and the tool conversation below.
 
 ```bash
-uv pip install "mlx-reason-ct[tools]>=0.11.0"
+uv pip install "mlx-reason-ct[tools]>=0.12.0"
 ```
 
 `response_choices` restricts the answer to one of the strings you supply.
@@ -342,7 +341,7 @@ For the CLI and MCP server, install the `generate` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[generate,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[generate,mcp]>=0.18.0"
 medmlx doctor mlx-reason-ct
 medmlx describe mlx-reason-ct
 ```
@@ -355,4 +354,4 @@ medmlx run mlx-reason-ct image_path=ct.nii.gz output_dir=outputs/hub-report
 
 ## License
 
-Port contributions: [Apache-2.0](https://github.com/MedMLX/mlx-reason-ct/blob/v0.11.0/LICENSE). NVIDIA model materials and weights: OpenMDW-1.1. See [third-party notices](https://github.com/MedMLX/mlx-reason-ct/blob/v0.11.0/THIRD_PARTY_NOTICES.md).
+Port contributions: [Apache-2.0](https://github.com/MedMLX/mlx-reason-ct/blob/v0.12.0/LICENSE). NVIDIA model materials and weights: OpenMDW-1.1. See [third-party notices](https://github.com/MedMLX/mlx-reason-ct/blob/v0.12.0/THIRD_PARTY_NOTICES.md).
