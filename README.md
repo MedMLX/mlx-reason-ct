@@ -100,7 +100,7 @@ Omit `--prompt` to generate a structured report. The following options apply to
 | `--tools` | A JSON file of function schemas; see [Tool conversations](#tool-conversations) |
 | `--tool-choice required` | Restricts the answer to one call of a tool from `--tools` |
 | `--tool-history` | A JSON file of assistant and tool turns, ending in a tool result |
-| `--max-new-tokens` | 1–8192 (default 1024) |
+| `--max-new-tokens` | 1–8192 (default 2048) |
 | `--precision` | A profile from [Precision](#precision) |
 | `--quantize` | `none` (the default), `8bit` or `4bit`; see [Quantization](#quantization) |
 | `--kv-cache-dtype` | `float32` or `bfloat16`; see [Quantization](#quantization) |
